@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '12';
+const VERSION = '13';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -475,19 +475,15 @@ async function buildDiorama() {
           float ft = uFlowTime;
 
           if (isWaterfall > 0.05) {
-            // Feather advection smoothly to 0 near the top/bottom of each stream so it NEVER pulls lip/eyelid seams!
-            float safeUp1 = smoothstep(0.35, 0.70, texture2D(tMask, vUv + vec2(0.0, 0.014)).b);
-            float safeUp2 = smoothstep(0.35, 0.70, texture2D(tMask, vUv + vec2(0.0, 0.026)).b);
-            float flowSafe = safeUp1 * safeUp2;
-
-            // Dual-phase ping-pong UV advection using strictly monotonic ft (NEVER reverses!)
-            float pA = fract(ft * 0.95);
-            float pB = fract(ft * 0.95 + 0.5);
+            // Bold dual-phase ping-pong UV advection across the full waterfalls (strictly monotonic ft!)
+            float pA = fract(ft * 1.15);
+            float pB = fract(ft * 1.15 + 0.5);
             float blend = abs(2.0 * pA - 1.0);
 
-            float flowDist = 0.022 * flowSafe;
-            float swayA = (vnoise(vec2(vUv.x * 42.0, vUv.y * 16.0 + ft * 2.4)) - 0.5) * 0.0024 * flowSafe;
-            float swayB = (vnoise(vec2(vUv.x * 42.0 + 7.1, vUv.y * 16.0 + ft * 2.4)) - 0.5) * 0.0024 * flowSafe;
+            float flowDist = 0.036 + uLoad * 0.018;
+            float turbAmp = 0.0028 + uLoad * 0.0024;
+            float swayA = (vnoise(vec2(vUv.x * 46.0, vUv.y * 18.0 + ft * 3.0)) - 0.5) * turbAmp;
+            float swayB = (vnoise(vec2(vUv.x * 46.0 + 7.1, vUv.y * 18.0 + ft * 3.0)) - 0.5) * turbAmp;
 
             vec2 uvA = vUv + vec2(swayA, pA * flowDist);
             vec2 uvB = vUv + vec2(swayB, pB * flowDist);
@@ -496,15 +492,15 @@ async function buildDiorama() {
             vec3 wB = texture2D(tMask, uvB).b > 0.35 ? sampleScene(uvB) : baseCol;
             vec3 advected = mix(wA, wB, blend);
 
-            // Domain-warped downward-streaming water ribbons (both subtle troughs & bright frothy crests)
+            // Domain-warped downward-streaming water ribbons & crisp foam streaks
             float warp = (vnoise(vec2(vUv.x * 36.0, vUv.y * 14.0 + ft * 3.2)) - 0.5) * 1.2;
-            float n1 = fbm(vec2(vUv.x * 64.0 + warp, vUv.y * 10.0 + ft * 4.6));
-            float n2 = fbm(vec2(vUv.x * 118.0 - warp * 0.8 + 3.1, vUv.y * 18.0 + ft * 7.2));
-            float n3 = vnoise(vec2(vUv.x * 165.0 + 7.4, vUv.y * 28.0 + ft * 9.8));
+            float n1 = fbm(vec2(vUv.x * 64.0 + warp, vUv.y * 10.0 + ft * 4.8));
+            float n2 = fbm(vec2(vUv.x * 118.0 - warp * 0.8 + 3.1, vUv.y * 18.0 + ft * 7.5));
+            float n3 = vnoise(vec2(vUv.x * 165.0 + 7.4, vUv.y * 28.0 + ft * 10.2));
 
             float flowVal = n1 * 0.55 + n2 * 0.35 + n3 * 0.22;
             float troughShade = mix(0.84, 1.12, smoothstep(0.22, 0.78, flowVal));
-            float foam = smoothstep(0.50 - uLoad * 0.12, 0.86, flowVal);
+            float foam = smoothstep(0.48 - uLoad * 0.12, 0.85, flowVal);
             float glint = pow(smoothstep(0.68, 0.96, n3), 2.5);
             float cling = 0.60 + 0.40 * smoothstep(0.20, 0.85, waterLum);
 
@@ -1127,7 +1123,8 @@ function resize() {
   camera.updateProjectionMatrix();
 
   const fitAspect = Math.min(camera.aspect, 1.0);
-  state.baseCamZ = 2.78 / Math.max(fitAspect, 0.62);
+  // Tight 1:1 framing: full island fits edge-to-edge with minimal margin on left & right sides
+  state.baseCamZ = 2.94 / Math.max(fitAspect, 0.45);
 
   renderTarget.setSize(Math.round(w * dpr), Math.round(h * dpr));
 }
@@ -1139,8 +1136,8 @@ const activePointers = new Map();
 let lastDragX = 0;
 let lastDragY = 0;
 let lastPinchDist = 0;
-const MAX_YAW = THREE.MathUtils.degToRad(14.0);
-const MAX_PITCH = THREE.MathUtils.degToRad(9.0);
+const MAX_YAW = THREE.MathUtils.degToRad(17.5);
+const MAX_PITCH = THREE.MathUtils.degToRad(9.5);
 const MIN_ZOOM = 0.78;
 const MAX_ZOOM = 2.6;
 
@@ -1317,11 +1314,9 @@ function animate() {
     state.autoPhase += dt;
     const cycle = (state.autoPhase % 15.0) / 15.0;
 
-    desiredYaw = Math.sin(cycle * Math.PI * 2.0) * THREE.MathUtils.degToRad(13.5);
-    desiredPitch = Math.sin(cycle * Math.PI * 4.0) * THREE.MathUtils.degToRad(6.5);
-
-    const zoomWave = Math.sin(Math.max(0, Math.min(1, (cycle - 0.30) / 0.58)) * Math.PI);
-    desiredZoom = 1.0 + zoomWave * 0.34;
+    desiredYaw = Math.sin(cycle * Math.PI * 2.0) * THREE.MathUtils.degToRad(17.0);
+    desiredPitch = Math.sin(cycle * Math.PI * 4.0) * THREE.MathUtils.degToRad(7.5);
+    desiredZoom = 1.0;
 
     let autoLoad = 0.0;
     if (cycle > 0.35 && cycle < 0.75) {
