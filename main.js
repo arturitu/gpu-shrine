@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '14';
+const VERSION = '15';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -18,6 +18,7 @@ const IDLE_AUTO_DELAY = 3.5;
 
 // --- State ---
 const state = {
+  pixelMode: true, // Provisional exaggerated pixel-art test
   load: 0.0,
   targetLoad: 0.0,
   flowTime: 0.0,   // Monotonic integrated time for water (NEVER reverses direction!)
@@ -58,6 +59,7 @@ const loaderEl = document.getElementById('loader');
 const hudTop = document.getElementById('hud-top');
 const hudBottom = document.getElementById('hud-bottom');
 const btnCompute = document.getElementById('btn-compute');
+const btnPixel = document.getElementById('btn-pixel');
 const tierLabel = document.getElementById('tier-label');
 const burnReadout = document.getElementById('burn-readout');
 const heatDot = document.getElementById('heat-dot');
@@ -87,6 +89,9 @@ const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
 const postUniforms = {
   tDiffuse: { value: renderTarget.texture },
+  uArtRes: { value: new THREE.Vector2(150, 150) },
+  uTexel: { value: new THREE.Vector2(1 / 300, 1 / 300) },
+  uPixelMode: { value: 1.0 },
   uTime: { value: 0 },
   uGlitch: { value: 0.0 },
 };
@@ -103,12 +108,49 @@ const postMaterial = new THREE.ShaderMaterial({
   fragmentShader: /* glsl */ `
     precision highp float;
     uniform sampler2D tDiffuse;
+    uniform vec2 uArtRes;
+    uniform vec2 uTexel;
+    uniform float uPixelMode;
     uniform float uTime;
     uniform float uGlitch;
     varying vec2 vUv;
 
     float hash11(float p) {
       return fract(sin(p * 127.1) * 43758.5453123);
+    }
+
+    float bayer4(vec2 p) {
+      vec2 f = mod(floor(p), 4.0);
+      int idx = int(f.x) + int(f.y) * 4;
+      if (idx == 0) return 0.0 / 16.0;
+      if (idx == 1) return 8.0 / 16.0;
+      if (idx == 2) return 2.0 / 16.0;
+      if (idx == 3) return 10.0 / 16.0;
+      if (idx == 4) return 12.0 / 16.0;
+      if (idx == 5) return 4.0 / 16.0;
+      if (idx == 6) return 14.0 / 16.0;
+      if (idx == 7) return 6.0 / 16.0;
+      if (idx == 8) return 3.0 / 16.0;
+      if (idx == 9) return 11.0 / 16.0;
+      if (idx == 10) return 1.0 / 16.0;
+      if (idx == 11) return 9.0 / 16.0;
+      if (idx == 12) return 15.0 / 16.0;
+      if (idx == 13) return 7.0 / 16.0;
+      if (idx == 14) return 13.0 / 16.0;
+      return 5.0 / 16.0;
+    }
+
+    vec3 sampleCell(vec2 uv) {
+      if (uPixelMode > 0.5) {
+        vec2 cell = (floor(uv * uArtRes) + 0.5) / uArtRes;
+        vec2 o = uTexel * 0.5;
+        vec3 s0 = texture2D(tDiffuse, cell + vec2(-o.x, -o.y)).rgb;
+        vec3 s1 = texture2D(tDiffuse, cell + vec2( o.x, -o.y)).rgb;
+        vec3 s2 = texture2D(tDiffuse, cell + vec2(-o.x,  o.y)).rgb;
+        vec3 s3 = texture2D(tDiffuse, cell + vec2( o.x,  o.y)).rgb;
+        return (s0 + s1 + s2 + s3) * 0.25;
+      }
+      return texture2D(tDiffuse, uv).rgb;
     }
 
     void main() {
@@ -122,12 +164,35 @@ const postMaterial = new THREE.ShaderMaterial({
         }
       }
 
-      vec3 col = texture2D(tDiffuse, uv).rgb;
+      vec3 col = sampleCell(uv);
 
       if (uGlitch > 0.02) {
         float ca = 0.0035 * uGlitch;
-        col.r = texture2D(tDiffuse, uv + vec2(ca, 0.0)).r;
-        col.b = texture2D(tDiffuse, uv - vec2(ca, 0.0)).b;
+        col.r = sampleCell(uv + vec2(ca, 0.0)).r;
+        col.b = sampleCell(uv - vec2(ca, 0.0)).b;
+      }
+
+      // Exaggerated chunky 16-bit pixel-art treatment (vibrant palette + crisp Bayer 4x4 dithering + subtle silhouette)
+      if (uPixelMode > 0.5) {
+        vec2 px = 1.0 / uArtRes;
+        float cL = dot(col, vec3(0.299, 0.587, 0.114));
+        float nL = dot(sampleCell(uv + vec2(0.0, px.y)), vec3(0.299, 0.587, 0.114));
+        float sL = dot(sampleCell(uv - vec2(0.0, px.y)), vec3(0.299, 0.587, 0.114));
+        float eL = dot(sampleCell(uv + vec2(px.x, 0.0)), vec3(0.299, 0.587, 0.114));
+        float wL = dot(sampleCell(uv - vec2(px.x, 0.0)), vec3(0.299, 0.587, 0.114));
+        float edge = abs(cL - nL) + abs(cL - sL) + abs(cL - eL) + abs(cL - wL);
+
+        // Crisp dark outline on strong silhouettes
+        col *= 1.0 - smoothstep(0.32, 0.75, edge) * 0.38;
+
+        // Boost saturation slightly so cyan, fiery orange, and pink pop in limited palette
+        float gray = dot(col, vec3(0.299, 0.587, 0.114));
+        col = mix(vec3(gray), col, 1.18);
+
+        // Strong 10-level retro palette quantization with crisp 4x4 Bayer dithering
+        float dither = (bayer4(uv * uArtRes) - 0.5) * 0.095;
+        float levels = 10.0;
+        col = floor(clamp(col + dither, 0.0, 1.0) * levels + 0.5) / levels;
       }
 
       vec2 vig = uv - 0.5;
@@ -1144,8 +1209,8 @@ function buildRain() {
 
     const phase = Math.random();
     const speed = 0.85 + Math.random() * 0.65;
-    const len = 0.065 + Math.random() * 0.075;
-    const alphaSeed = 0.35 + Math.random() * 0.65;
+    const len = 0.12 + Math.random() * 0.12;
+    const alphaSeed = 0.50 + Math.random() * 0.50;
 
     const vBase = i * 4;
     for (let c = 0; c < 4; c++) {
@@ -1216,10 +1281,9 @@ function buildRain() {
         center.y -= life * 2.25;
         center.x += life * 0.16;
 
-        // Thin slanted raindrop streak in view space
-        float width = 0.0042;
+        // Clearly visible thin slanted raindrop streak in view space (avoids sub-pixel drop on mobile)
+        float width = 0.015;
         vec2 local = vec2(aCorner.x * width, aCorner.y * streakLen);
-        // Tilt streak slightly (~4 deg) along the wind fall vector
         float slant = -0.07;
         local.x += local.y * slant;
 
@@ -1229,7 +1293,7 @@ function buildRain() {
 
         vUv = uv;
         float edgeFade = smoothstep(0.0, 0.10, life) * (1.0 - smoothstep(0.85, 1.0, life));
-        vAlpha = edgeFade * alphaSeed * (0.24 + uLoad * 0.14);
+        vAlpha = edgeFade * alphaSeed * (0.48 + uLoad * 0.28);
       }
     `,
     fragmentShader: /* glsl */ `
@@ -1271,7 +1335,29 @@ function resize() {
   // Tight 1:1 framing: full island fits edge-to-edge with minimal margin on left & right sides
   state.baseCamZ = 2.94 / Math.max(fitAspect, 0.45);
 
-  renderTarget.setSize(Math.round(w * dpr), Math.round(h * dpr));
+  if (state.pixelMode) {
+    // Exaggerated chunky 16-bit pixel grid (150px mobile / 185px desktop), 2x supersampled
+    const artShort = isMobile ? 150 : 185;
+    let artW, artH;
+    if (w < h) {
+      artW = artShort;
+      artH = Math.round((artShort * h) / w);
+    } else {
+      artH = artShort;
+      artW = Math.round((artShort * w) / h);
+    }
+    const rtW = artW * 2;
+    const rtH = artH * 2;
+    renderTarget.setSize(rtW, rtH);
+    postUniforms.uArtRes.value.set(artW, artH);
+    postUniforms.uTexel.value.set(1 / rtW, 1 / rtH);
+  } else {
+    const rtW = Math.round(w * dpr);
+    const rtH = Math.round(h * dpr);
+    renderTarget.setSize(rtW, rtH);
+    postUniforms.uArtRes.value.set(rtW, rtH);
+    postUniforms.uTexel.value.set(1 / rtW, 1 / rtH);
+  }
 }
 
 window.addEventListener('resize', resize);
@@ -1387,6 +1473,14 @@ window.addEventListener('pointerup', () => {
 });
 window.addEventListener('pointercancel', () => {
   state.holdingCompute = false;
+});
+
+btnPixel.addEventListener('click', () => {
+  markInteraction(clock.elapsedTime);
+  state.pixelMode = !state.pixelMode;
+  btnPixel.classList.toggle('active', state.pixelMode);
+  postUniforms.uPixelMode.value = state.pixelMode ? 1.0 : 0.0;
+  resize();
 });
 
 // --- Zero-Fade Snappy Facial Expression Controller ---
