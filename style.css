@@ -138,6 +138,8 @@ body {
 .frame-stamp.top-left { top: 9px; left: 11px; }
 .frame-stamp.top-right { top: 9px; right: 11px; color: var(--bone); }
 .frame-stamp.bottom-left { bottom: 9px; left: 11px; color: var(--muted); }
+.frame-stamp.bottom-center { bottom: 9px; left: 50%; transform: translateX(-50%); color: var(--bone); }
+.frame-stamp.bottom-center.loop-mark { color: var(--vermilion); }
 .frame-stamp.bottom-right { bottom: 9px; right: 11px; color: var(--muted); }
 
 .rec-sq {

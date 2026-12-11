@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '18';
+const VERSION = '19';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -15,6 +15,8 @@ const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
 const MESH_RES = isMobile ? 260 : 340;
 const DEPTH_SCALE = 0.44;
 const IDLE_AUTO_DELAY = 3.5;
+const LOOP_DURATION = 15.0;
+const LOOP_FRAMES = 900;
 
 // --- State ---
 const state = {
@@ -31,7 +33,7 @@ const state = {
   pitch: 0,
   zoom: 1.0,
   targetZoom: 1.0,
-  baseCamZ: 2.94,
+  baseCamZ: 3.38,
   gyroYaw: 0,
   gyroPitch: 0,
   lastInteraction: -10,
@@ -58,9 +60,9 @@ const loaderEl = document.getElementById('loader');
 const captureFrame = document.getElementById('capture-frame');
 const hudBottom = document.getElementById('hud-bottom');
 const btnCompute = document.getElementById('btn-compute');
-const btnFrame = document.getElementById('btn-frame');
 const tierLabel = document.getElementById('tier-label');
 const burnReadout = document.getElementById('burn-readout');
+const loopCounter = document.getElementById('loop-counter');
 const heatDot = document.getElementById('heat-dot');
 
 // --- Renderer & Scene ---
@@ -1115,15 +1117,21 @@ function buildEmbers() {
   dioramaGroup.add(new THREE.Points(geo, mat));
 }
 
-// --- Surface-Aware 3D Rain + Synchronized Impact Splashes (Lands ONLY on the Diorama!) ---
+// --- Surface-Aware 3D Rain + Synchronized Impact Splashes & Ground Ripples ---
 function buildRain(depth, visible, gridSize) {
   // Collect valid top/front diorama surface hit points (skip black void & underside hanging roots)
+  // Bias toward lower ground/floor region (y 45%-80%) so floor splashes read clearly
   const validIndices = [];
-  for (let y = 0; y < Math.floor(gridSize * 0.80); y++) {
+  const groundStartY = Math.floor(gridSize * 0.45);
+  const maxY = Math.floor(gridSize * 0.80);
+  for (let y = 0; y < maxY; y++) {
     for (let x = 0; x < gridSize; x++) {
       const idx = y * gridSize + x;
       if (visible[idx] && depth[idx] > 0.06) {
         validIndices.push(idx);
+        if (y >= groundStartY) {
+          validIndices.push(idx);
+        }
       }
     }
   }
@@ -1147,7 +1155,7 @@ function buildRain(depth, visible, gridSize) {
       z: (d - 0.45) * DEPTH_SCALE + 0.018,
       phase: Math.random(),
       speed: 0.78 + Math.random() * 0.55,
-      fallH: 0.48 + Math.random() * 0.42, // Drop spawns right above the target surface & stops on hit!
+      fallH: 0.44 + Math.random() * 0.38, // Drop spawns right above the target surface & stops on hit!
       alphaSeed: 0.50 + Math.random() * 0.50,
     });
   }
@@ -1170,50 +1178,51 @@ function buildRain(depth, visible, gridSize) {
     uLoad: { value: 0 },
   };
 
-  // 1) Falling raindrop streaks terminating cleanly on each surface impact point
-  {
-    const positions = new Float32Array(count * 4 * 3);
-    const corners = new Float32Array(count * 4 * 2);
-    const uvs = new Float32Array(count * 4 * 2);
-    const meta = new Float32Array(count * 4 * 4); // x: phase, y: speed, z: fallH, w: alphaSeed
-    const indices = new Uint16Array(count * 6);
+  // Shared quad geometry for streaks and ground impact ripples
+  const positions = new Float32Array(count * 4 * 3);
+  const corners = new Float32Array(count * 4 * 2);
+  const uvs = new Float32Array(count * 4 * 2);
+  const meta = new Float32Array(count * 4 * 4); // x: phase, y: speed, z: fallH, w: alphaSeed
+  const indices = new Uint16Array(count * 6);
 
-    for (let i = 0; i < count; i++) {
-      const h = hits[i];
-      const vBase = i * 4;
-      for (let c = 0; c < 4; c++) {
-        const vi = vBase + c;
-        positions[vi * 3] = h.x;
-        positions[vi * 3 + 1] = h.y;
-        positions[vi * 3 + 2] = h.z;
+  for (let i = 0; i < count; i++) {
+    const h = hits[i];
+    const vBase = i * 4;
+    for (let c = 0; c < 4; c++) {
+      const vi = vBase + c;
+      positions[vi * 3] = h.x;
+      positions[vi * 3 + 1] = h.y;
+      positions[vi * 3 + 2] = h.z;
 
-        corners[vi * 2] = quadCorners[c][0];
-        corners[vi * 2 + 1] = quadCorners[c][1];
-        uvs[vi * 2] = quadUvs[c][0];
-        uvs[vi * 2 + 1] = quadUvs[c][1];
+      corners[vi * 2] = quadCorners[c][0];
+      corners[vi * 2 + 1] = quadCorners[c][1];
+      uvs[vi * 2] = quadUvs[c][0];
+      uvs[vi * 2 + 1] = quadUvs[c][1];
 
-        meta[vi * 4] = h.phase;
-        meta[vi * 4 + 1] = h.speed;
-        meta[vi * 4 + 2] = h.fallH;
-        meta[vi * 4 + 3] = h.alphaSeed;
-      }
-
-      const iBase = i * 6;
-      indices[iBase] = vBase;
-      indices[iBase + 1] = vBase + 1;
-      indices[iBase + 2] = vBase + 2;
-      indices[iBase + 3] = vBase + 1;
-      indices[iBase + 4] = vBase + 3;
-      indices[iBase + 5] = vBase + 2;
+      meta[vi * 4] = h.phase;
+      meta[vi * 4 + 1] = h.speed;
+      meta[vi * 4 + 2] = h.fallH;
+      meta[vi * 4 + 3] = h.alphaSeed;
     }
 
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('aCorner', new THREE.BufferAttribute(corners, 2));
-    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
-    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    const iBase = i * 6;
+    indices[iBase] = vBase;
+    indices[iBase + 1] = vBase + 1;
+    indices[iBase + 2] = vBase + 2;
+    indices[iBase + 3] = vBase + 1;
+    indices[iBase + 4] = vBase + 3;
+    indices[iBase + 5] = vBase + 2;
+  }
 
+  const sharedQuadGeo = new THREE.BufferGeometry();
+  sharedQuadGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  sharedQuadGeo.setAttribute('aCorner', new THREE.BufferAttribute(corners, 2));
+  sharedQuadGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  sharedQuadGeo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
+  sharedQuadGeo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+  // 1) Falling raindrop streaks terminating cleanly on each surface impact point
+  {
     const mat = new THREE.ShaderMaterial({
       uniforms: rainUniforms,
       transparent: true,
@@ -1246,8 +1255,8 @@ function buildRain(depth, visible, gridSize) {
           center.y += remain * fallH;
           center.x -= remain * fallH * 0.075; // Subtle wind slant matching smoke
 
-          float streakLen = (0.09 + 0.04 * alphaSeed) * (1.0 + uLoad * 0.2);
-          float width = 0.011;
+          float streakLen = (0.048 + 0.024 * alphaSeed) * (1.0 + uLoad * 0.15);
+          float width = 0.0058;
           vec2 local = vec2(aCorner.x * width, aCorner.y * streakLen);
           local.x += local.y * -0.075;
 
@@ -1257,7 +1266,7 @@ function buildRain(depth, visible, gridSize) {
 
           vUv = uv;
           float fade = smoothstep(0.0, 0.22, fallT) * (1.0 - smoothstep(0.88, 1.0, fallT));
-          vAlpha = inFall * fade * alphaSeed * (0.42 + uLoad * 0.24);
+          vAlpha = inFall * fade * alphaSeed * (0.40 + uLoad * 0.22);
         }
       `,
       fragmentShader: /* glsl */ `
@@ -1279,19 +1288,19 @@ function buildRain(depth, visible, gridSize) {
       `,
     });
 
-    const rainMesh = new THREE.Mesh(geo, mat);
+    const rainMesh = new THREE.Mesh(sharedQuadGeo, mat);
     rainMesh.frustumCulled = false;
     rainMesh.renderOrder = 12;
     dioramaGroup.add(rainMesh);
   }
 
-  // 2) Synchronized surface impact splashes popping right where each drop hits the diorama!
+  // 2) Synchronized surface impact splashes popping right where each drop hits the diorama
   {
     const dropsPerHit = 3;
     const splashCount = count * dropsPerHit;
     const pos = new Float32Array(splashCount * 3);
     const vel = new Float32Array(splashCount * 3);
-    const meta = new Float32Array(splashCount * 3); // x: phase, y: speed, z: alphaSeed
+    const sMeta = new Float32Array(splashCount * 3); // x: phase, y: speed, z: alphaSeed
 
     for (let i = 0; i < count; i++) {
       const h = hits[i];
@@ -1302,21 +1311,21 @@ function buildRain(depth, visible, gridSize) {
         pos[si * 3 + 2] = h.z;
 
         const angle = (k / dropsPerHit) * Math.PI * 2 + Math.random() * 1.4;
-        const spread = 0.018 + Math.random() * 0.022;
+        const spread = 0.012 + Math.random() * 0.016;
         vel[si * 3] = Math.cos(angle) * spread;
-        vel[si * 3 + 1] = 0.026 + Math.random() * 0.026;
+        vel[si * 3 + 1] = 0.018 + Math.random() * 0.018;
         vel[si * 3 + 2] = Math.sin(angle) * spread * 0.5;
 
-        meta[si * 3] = h.phase;
-        meta[si * 3 + 1] = h.speed;
-        meta[si * 3 + 2] = h.alphaSeed;
+        sMeta[si * 3] = h.phase;
+        sMeta[si * 3 + 1] = h.speed;
+        sMeta[si * 3 + 2] = h.alphaSeed;
       }
     }
 
     const sGeo = new THREE.BufferGeometry();
     sGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     sGeo.setAttribute('aVel', new THREE.BufferAttribute(vel, 3));
-    sGeo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 3));
+    sGeo.setAttribute('aMeta', new THREE.BufferAttribute(sMeta, 3));
 
     const sMat = new THREE.ShaderMaterial({
       uniforms: rainUniforms,
@@ -1338,13 +1347,13 @@ function buildRain(depth, visible, gridSize) {
 
           vec3 p = position;
           p.x += aVel.x * st;
-          p.y += aVel.y * st - 0.048 * st * st;
+          p.y += aVel.y * st - 0.036 * st * st;
           p.z += aVel.z * st;
 
           vec4 mv = modelViewMatrix * vec4(p, 1.0);
           gl_Position = projectionMatrix * mv;
-          gl_PointSize = (3.4 + uLoad * 1.2) * (1.0 - st * 0.45) * (3.2 / max(-mv.z, 0.5));
-          vAlpha = inSplash * sin(st * 3.14159) * aMeta.z * (0.65 + uLoad * 0.25);
+          gl_PointSize = (2.2 + uLoad * 0.8) * (1.0 - st * 0.45) * (3.2 / max(-mv.z, 0.5));
+          vAlpha = inSplash * sin(st * 3.14159) * aMeta.z * (0.62 + uLoad * 0.25);
         }
       `,
       fragmentShader: /* glsl */ `
@@ -1365,6 +1374,71 @@ function buildRain(depth, visible, gridSize) {
     splashPoints.renderOrder = 12;
     dioramaGroup.add(splashPoints);
   }
+
+  // 3) Expanding ground splash ripple rings right at each impact point
+  {
+    const rMat = new THREE.ShaderMaterial({
+      uniforms: rainUniforms,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */ `
+        attribute vec2 aCorner;
+        attribute vec4 aMeta;
+        uniform float uRainTime;
+        uniform float uLoad;
+
+        varying vec2 vUv;
+        varying float vAlpha;
+        varying float vProgress;
+
+        void main() {
+          float phase = aMeta.x;
+          float speed = aMeta.y;
+          float alphaSeed = aMeta.w;
+
+          float cycle = fract(phase + uRainTime * 0.92 * speed);
+          float inSplash = step(0.74, cycle);
+          float st = clamp((cycle - 0.74) / 0.26, 0.0, 1.0);
+
+          float radius = (0.008 + st * 0.026) * (0.85 + alphaSeed * 0.35);
+          vec2 local = vec2(aCorner.x * radius, aCorner.y * radius * 0.42);
+
+          vec4 mvCenter = modelViewMatrix * vec4(position, 1.0);
+          mvCenter.xy += local;
+          gl_Position = projectionMatrix * mvCenter;
+
+          vUv = uv;
+          vProgress = st;
+          vAlpha = inSplash * (1.0 - st) * smoothstep(0.0, 0.15, st) * alphaSeed * (0.48 + uLoad * 0.20);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        varying vec2 vUv;
+        varying float vAlpha;
+        varying float vProgress;
+
+        void main() {
+          if (vAlpha < 0.005) discard;
+          vec2 c = vUv * 2.0 - 1.0;
+          float r = length(c);
+          if (r > 1.0) discard;
+          float ring = smoothstep(0.45, 0.78, r) * (1.0 - smoothstep(0.80, 1.0, r));
+          float a = ring * vAlpha;
+          if (a < 0.005) discard;
+          gl_FragColor = vec4(0.82, 0.96, 1.0, a);
+        }
+      `,
+    });
+
+    const rippleMesh = new THREE.Mesh(sharedQuadGeo, rMat);
+    rippleMesh.frustumCulled = false;
+    rippleMesh.renderOrder = 12;
+    dioramaGroup.add(rippleMesh);
+  }
 }
 
 // --- Resize (Pure Native HD) ---
@@ -1378,8 +1452,8 @@ function resize() {
   camera.updateProjectionMatrix();
 
   const fitAspect = Math.min(camera.aspect, 1.0);
-  // Tight 1:1 framing: full island fits edge-to-edge with minimal margin on left & right sides
-  state.baseCamZ = 2.94 / Math.max(fitAspect, 0.45);
+  // Framed 1:1 composition: full diorama fits inside the 94vw square frame even at max yaw swing
+  state.baseCamZ = 3.38 / Math.max(fitAspect, 0.45);
 
   renderTarget.setSize(Math.round(w * dpr), Math.round(h * dpr));
 }
@@ -1401,6 +1475,7 @@ function markInteraction(nowSec) {
   if (state.autoMode) {
     state.autoMode = false;
     hudBottom.classList.remove('auto-hidden');
+    captureFrame.classList.add('hidden');
   }
 }
 
@@ -1498,15 +1573,6 @@ window.addEventListener('pointercancel', () => {
   state.holdingCompute = false;
 });
 
-let showFrame = true;
-btnFrame.addEventListener('click', () => {
-  markInteraction(clock.elapsedTime);
-  showFrame = !showFrame;
-  captureFrame.classList.toggle('hidden', !showFrame);
-  btnFrame.classList.toggle('active', showFrame);
-  btnFrame.textContent = showFrame ? 'FRAME : ON' : 'FRAME : OFF';
-});
-
 // --- Zero-Fade Snappy Facial Expression Controller ---
 function updateExpressions(t, dt) {
   if (state.overloadSnapTimer > 0) {
@@ -1567,14 +1633,20 @@ function animate() {
   const idleFor = t - state.lastInteraction;
   if (!state.autoMode && !state.holdingCompute && activePointers.size === 0 && idleFor > IDLE_AUTO_DELAY) {
     state.autoMode = true;
+    state.autoPhase = 0;
+    state.autoSnapFired = false;
     hudBottom.classList.add('auto-hidden');
+    captureFrame.classList.remove('hidden');
   }
 
   let desiredYaw, desiredPitch, desiredZoom;
 
   if (state.autoMode) {
     state.autoPhase += dt;
-    const cycle = (state.autoPhase % 15.0) / 15.0;
+    const cycle = (state.autoPhase % LOOP_DURATION) / LOOP_DURATION;
+    const frameNum = Math.floor(cycle * LOOP_FRAMES) + 1;
+    loopCounter.textContent = `F ${String(frameNum).padStart(3, '0')} / ${LOOP_FRAMES}`;
+    loopCounter.classList.toggle('loop-mark', frameNum <= 10);
 
     desiredYaw = Math.sin(cycle * Math.PI * 2.0) * THREE.MathUtils.degToRad(17.0);
     desiredPitch = Math.sin(cycle * Math.PI * 4.0) * THREE.MathUtils.degToRad(7.5);
