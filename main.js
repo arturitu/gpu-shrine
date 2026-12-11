@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '3';
+const VERSION = '4';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -14,13 +14,13 @@ const ASSETS = {
 const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
 const MESH_RES = isMobile ? 260 : 340;
 const DEPTH_SCALE = 0.44;
-const IDLE_AUTO_DELAY = 3.5; // Seconds of no touch before cinematic auto-capture mode begins
+const IDLE_AUTO_DELAY = 3.5;
 
 // --- State ---
 const state = {
-  pixelMode: true,
-  heat: 0.0,
-  targetHeat: 0.0,
+  surge: 0.0,         // Smooth compute-surge intensity (0..1)
+  targetSurge: 0.0,
+  surgeWave: 1.5,     // Traveling cyan pulse down the waterfall (0..1.5)
   kwh: 0.0,
   glitch: 0.0,
   holdingCompute: false,
@@ -33,18 +33,23 @@ const state = {
   baseCamZ: 3.45,
   gyroYaw: 0,
   gyroPitch: 0,
-  lastInteraction: -10, // Start ready to enter auto mode quickly if untouched
+  lastInteraction: -10,
   autoMode: false,
   autoPhase: 0,
-  // Facial animation weights
-  blinkWeight: 0,
-  lookDownWeight: 0,
-  overloadWeight: 0,
-  nextBlinkAt: 2.2,
-  blinkTimer: -1,
+  autoSurgeFired: false,
+
+  // Discrete zero-fade facial expression controller
+  // 0 = albedo (looking at camera), 1 = lookdown (looking at crowd), 2 = blink (shut), 3 = overload (subliminal snap)
+  gazeState: 0,       // 0 or 1 (swaps ONLY while eyes are shut during a blink!)
+  wantGazeToggle: false,
+  blinkActive: false,
+  blinkTimer: 0,
+  blinkDuration: 0.13,
+  nextBlinkAt: 2.0,
   doubleBlink: false,
-  nextLookAt: 4.5,
-  lookHoldUntil: 0,
+  pendingSecondBlink: false,
+  overloadSnapTimer: 0,
+  activeFaceIndex: 0,
 };
 
 // --- DOM ---
@@ -53,7 +58,6 @@ const loaderEl = document.getElementById('loader');
 const hudTop = document.getElementById('hud-top');
 const hudBottom = document.getElementById('hud-bottom');
 const btnCompute = document.getElementById('btn-compute');
-const btnPixel = document.getElementById('btn-pixel');
 const tierLabel = document.getElementById('tier-label');
 const burnReadout = document.getElementById('burn-readout');
 const heatDot = document.getElementById('heat-dot');
@@ -71,25 +75,20 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 20);
 camera.position.set(0, 0, state.baseCamZ);
 
-// Offscreen render target (2x supersampled in Pixel mode)
-const renderTarget = new THREE.WebGLRenderTarget(640, 640, {
+// Full-resolution offscreen render target for crisp HD post-processing (vignette + 1-frame snap glitch)
+const renderTarget = new THREE.WebGLRenderTarget(1024, 1024, {
   minFilter: THREE.LinearFilter,
   magFilter: THREE.LinearFilter,
   format: THREE.RGBAFormat,
   depthBuffer: true,
 });
 
-// Fullscreen post-processing scene
 const postScene = new THREE.Scene();
 const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
 const postUniforms = {
   tDiffuse: { value: renderTarget.texture },
-  uArtRes: { value: new THREE.Vector2(320, 320) },
-  uTexel: { value: new THREE.Vector2(1 / 640, 1 / 640) },
   uTime: { value: 0 },
-  uPixelMode: { value: 1.0 },
-  uHeat: { value: 0.0 },
   uGlitch: { value: 0.0 },
 };
 
@@ -105,81 +104,35 @@ const postMaterial = new THREE.ShaderMaterial({
   fragmentShader: /* glsl */ `
     precision highp float;
     uniform sampler2D tDiffuse;
-    uniform vec2 uArtRes;
-    uniform vec2 uTexel;
     uniform float uTime;
-    uniform float uPixelMode;
-    uniform float uHeat;
     uniform float uGlitch;
     varying vec2 vUv;
-
-    float bayer4(vec2 p) {
-      vec2 f = mod(floor(p), 4.0);
-      int idx = int(f.x) + int(f.y) * 4;
-      if (idx == 0) return 0.0 / 16.0;
-      if (idx == 1) return 8.0 / 16.0;
-      if (idx == 2) return 2.0 / 16.0;
-      if (idx == 3) return 10.0 / 16.0;
-      if (idx == 4) return 12.0 / 16.0;
-      if (idx == 5) return 4.0 / 16.0;
-      if (idx == 6) return 14.0 / 16.0;
-      if (idx == 7) return 6.0 / 16.0;
-      if (idx == 8) return 3.0 / 16.0;
-      if (idx == 9) return 11.0 / 16.0;
-      if (idx == 10) return 1.0 / 16.0;
-      if (idx == 11) return 9.0 / 16.0;
-      if (idx == 12) return 15.0 / 16.0;
-      if (idx == 13) return 7.0 / 16.0;
-      if (idx == 14) return 13.0 / 16.0;
-      return 5.0 / 16.0;
-    }
 
     float hash11(float p) {
       return fract(sin(p * 127.1) * 43758.5453123);
     }
 
-    vec3 sampleClean(vec2 uv) {
-      if (uPixelMode > 0.5) {
-        vec2 cell = (floor(uv * uArtRes) + 0.5) / uArtRes;
-        vec2 o = uTexel * 0.5;
-        vec3 s0 = texture2D(tDiffuse, cell + vec2(-o.x, -o.y)).rgb;
-        vec3 s1 = texture2D(tDiffuse, cell + vec2( o.x, -o.y)).rgb;
-        vec3 s2 = texture2D(tDiffuse, cell + vec2(-o.x,  o.y)).rgb;
-        vec3 s3 = texture2D(tDiffuse, cell + vec2( o.x,  o.y)).rgb;
-        return (s0 + s1 + s2 + s3) * 0.25;
-      }
-      return texture2D(tDiffuse, uv).rgb;
-    }
-
     void main() {
       vec2 uv = vUv;
 
-      // Thermal-throttle horizontal glitch burst
+      // Crisp 1-frame horizontal CRT slice snap during subliminal mask-slip
       if (uGlitch > 0.01) {
-        float row = floor(uv.y * 44.0);
-        float rnd = hash11(row + floor(uTime * 18.0));
-        if (rnd > 0.78) {
-          uv.x += (rnd - 0.89) * 0.14 * uGlitch;
+        float row = floor(uv.y * 34.0);
+        float rnd = hash11(row + floor(uTime * 30.0));
+        if (rnd > 0.74) {
+          uv.x += (rnd - 0.87) * 0.11 * uGlitch;
         }
       }
 
-      vec3 col = sampleClean(uv);
+      vec3 col = texture2D(tDiffuse, uv).rgb;
 
-      // Subtle chromatic aberration on overload/glitch
-      float ca = (0.0009 * uHeat + 0.0045 * uGlitch);
-      if (ca > 0.0005) {
-        col.r = sampleClean(uv + vec2(ca, 0.0)).r;
-        col.b = sampleClean(uv - vec2(ca, 0.0)).b;
+      if (uGlitch > 0.02) {
+        float ca = 0.004 * uGlitch;
+        col.r = texture2D(tDiffuse, uv + vec2(ca, 0.0)).r;
+        col.b = texture2D(tDiffuse, uv - vec2(ca, 0.0)).b;
       }
 
-      // Clean pixel-art palette quantization with gentle Bayer dithering
-      if (uPixelMode > 0.5) {
-        float dither = (bayer4(uv * uArtRes) - 0.5) * 0.030;
-        float levels = mix(24.0, 16.0, uHeat * 0.4);
-        col = floor(clamp(col + dither, 0.0, 1.0) * levels + 0.5) / levels;
-      }
-
-      // Subtle vignette
+      // Soft cinematic vignette
       vec2 vig = uv - 0.5;
       col *= 1.0 - dot(vig, vig) * 0.22;
 
@@ -210,7 +163,6 @@ function getGridPixels(img, size) {
   return ctx.getImageData(0, 0, size, size).data;
 }
 
-// Smooth depth while keeping thin structures (pylons/wires) intact and removing JPEG noise
 function prepareDepth(depthRGBA, albedoRGBA, size) {
   const raw = new Float32Array(size * size);
   const visible = new Uint8Array(size * size);
@@ -225,7 +177,7 @@ function prepareDepth(depthRGBA, albedoRGBA, size) {
     if (d > 0.025 || lum > 0.04) visible[i] = 1;
   }
 
-  // Fill thin visible elements (like pylon wires) that have near-zero depth from nearby depth
+  // Preserve thin structures (pylons/wires) with near-zero depth
   const filled = new Float32Array(raw);
   for (let y = 1; y < size - 1; y++) {
     for (let x = 1; x < size - 1; x++) {
@@ -245,7 +197,7 @@ function prepareDepth(depthRGBA, albedoRGBA, size) {
     }
   }
 
-  // Gentle edge-preserving bilateral smooth
+  // Edge-preserving bilateral smooth
   const out = new Float32Array(size * size);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
@@ -280,6 +232,7 @@ function prepareDepth(depthRGBA, albedoRGBA, size) {
 let meshUniforms = null;
 let steamUniforms = null;
 let splashUniforms = null;
+let dropUniforms = null;
 let particleUniforms = null;
 const dioramaGroup = new THREE.Group();
 scene.add(dioramaGroup);
@@ -318,7 +271,6 @@ async function buildDiorama() {
 
   const { depth, visible } = prepareDepth(depthRGBA, albedoRGBA, MESH_RES);
 
-  // Build continuous solid mesh (NO ugly black tears behind waterfalls!)
   const vertexCount = MESH_RES * MESH_RES;
   const positions = new Float32Array(vertexCount * 3);
   const uvs = new Float32Array(vertexCount * 2);
@@ -354,14 +306,12 @@ async function buildDiorama() {
       masks[idx * 3 + 1] = mG;
       masks[idx * 3 + 2] = mB;
 
-      // Measure local depth cliff steepness for subtle ambient occlusion instead of tearing holes
       const dR = x < MESH_RES - 1 ? depth[idx + 1] : d;
       const dL = x > 0 ? depth[idx - 1] : d;
       const dD = y < MESH_RES - 1 ? depth[idx + MESH_RES] : d;
       const dU = y > 0 ? depth[idx - MESH_RES] : d;
       steepness[idx] = Math.min(1.0, (Math.abs(d - dR) + Math.abs(d - dL) + Math.abs(d - dD) + Math.abs(d - dU)) * 2.4);
 
-      // Collect floating steam splats from upper green mask
       if (mG > 0.35 && y < MESH_RES * 0.52 && x % 2 === 0 && y % 2 === 0) {
         const sr = albedoRGBA[idx * 4] / 255.0;
         const sg = albedoRGBA[idx * 4 + 1] / 255.0;
@@ -375,7 +325,6 @@ async function buildDiorama() {
     }
   }
 
-  // Emit all triangles belonging to the diorama (only skip pure empty pitch-black background)
   const indices = [];
   for (let y = 0; y < MESH_RES - 1; y++) {
     for (let x = 0; x < MESH_RES - 1; x++) {
@@ -384,12 +333,8 @@ async function buildDiorama() {
       const c = a + MESH_RES;
       const dIdx = c + 1;
 
-      if (visible[a] && visible[b] && visible[c]) {
-        indices.push(a, c, b);
-      }
-      if (visible[b] && visible[c] && visible[dIdx]) {
-        indices.push(b, c, dIdx);
-      }
+      if (visible[a] && visible[b] && visible[c]) indices.push(a, c, b);
+      if (visible[b] && visible[c] && visible[dIdx]) indices.push(b, c, dIdx);
     }
   }
 
@@ -408,10 +353,9 @@ async function buildDiorama() {
     tNormals: { value: normalTex },
     tMask: { value: maskTex },
     uTime: { value: 0 },
-    uHeat: { value: 0 },
-    uBlink: { value: 0 },
-    uLookDown: { value: 0 },
-    uOverload: { value: 0 },
+    uSurge: { value: 0 },
+    uSurgeWave: { value: 1.5 },
+    uFaceIndex: { value: 0 }, // Discrete integer 0..3 (NO ghost-fading!)
   };
 
   const meshMat = new THREE.ShaderMaterial({
@@ -421,7 +365,7 @@ async function buildDiorama() {
       attribute vec3 aMask;
       attribute float aSteep;
       uniform float uTime;
-      uniform float uHeat;
+      uniform float uSurge;
 
       varying vec2 vUv;
       varying float vSteep;
@@ -430,30 +374,24 @@ async function buildDiorama() {
         vec3 pos = position;
         float t = uTime;
 
-        float isHeat = smoothstep(0.35, 0.7, aMask.r) * (1.0 - smoothstep(0.3, 0.6, aMask.b));
         float isWind = smoothstep(0.35, 0.7, aMask.g);
         float isLiquid = smoothstep(0.35, 0.7, aMask.b);
 
-        // BLUE MASK: Waterfall & pool micro-displacement
+        // Subtle physical surface ripple on waterfall & pool
         if (isLiquid > 0.05) {
-          float isWaterfall = smoothstep(0.33, 0.42, uv.y);
-          float speed = 6.0 + uHeat * 8.0;
-          pos.z += sin(uv.y * 65.0 + t * speed + uv.x * 20.0) * 0.006 * isWaterfall * isLiquid;
+          float isWaterfall = smoothstep(0.33, 0.40, uv.y);
+          float speed = 7.0 + uSurge * 7.0;
+          pos.z += sin(uv.y * 72.0 + t * speed + uv.x * 22.0) * 0.005 * isWaterfall * isLiquid;
 
           float poolDist = length(uv - vec2(0.45, 0.30));
-          pos.y += sin(poolDist * 95.0 - t * (4.2 + uHeat * 4.5)) * 0.0035 * (1.0 - isWaterfall) * isLiquid;
+          pos.y += sin(poolDist * 95.0 - t * (4.2 + uSurge * 4.0)) * 0.003 * (1.0 - isWaterfall) * isLiquid;
         }
 
-        // GREEN MASK (bottom roots & cables): gentle breeze sway
+        // Gentle breeze sway on hanging roots & cables under the island
         if (isWind > 0.05) {
           float isRoots = 1.0 - smoothstep(0.42, 0.50, uv.y);
           pos.x += sin(t * 2.1 + pos.x * 6.0) * 0.012 * isRoots * isWind;
           pos.z += cos(t * 1.7 + pos.x * 5.0) * 0.007 * isRoots * isWind;
-        }
-
-        // RED MASK: thermal vibration on burning GPU cores
-        if (isHeat > 0.05 && uHeat > 0.15) {
-          pos.z += sin(t * 34.0 + pos.y * 85.0) * 0.004 * uHeat * isHeat;
         }
 
         vUv = uv;
@@ -471,10 +409,9 @@ async function buildDiorama() {
       uniform sampler2D tNormals;
       uniform sampler2D tMask;
       uniform float uTime;
-      uniform float uHeat;
-      uniform float uBlink;
-      uniform float uLookDown;
-      uniform float uOverload;
+      uniform float uSurge;
+      uniform float uSurgeWave;
+      uniform int uFaceIndex;
 
       varying vec2 vUv;
       varying float vSteep;
@@ -507,92 +444,129 @@ async function buildDiorama() {
         return v;
       }
 
+      // Sample active expression texture cleanly with zero ghosting
+      vec3 sampleScene(vec2 uv) {
+        if (uFaceIndex == 1) return texture2D(tLookDown, uv).rgb;
+        if (uFaceIndex == 2) return texture2D(tBlink, uv).rgb;
+        if (uFaceIndex == 3) return texture2D(tOverload, uv).rgb;
+        return texture2D(tAlbedo, uv).rgb;
+      }
+
+      // Mask-safe texture fetch so flow-map advection never bleeds non-water pixels into streams
+      vec3 sampleWaterSafe(vec2 uv, vec3 fallbackCol) {
+        float mB = texture2D(tMask, uv).b;
+        if (mB < 0.38) return fallbackCol;
+        return sampleScene(uv);
+      }
+
       void main() {
         vec3 m = texture2D(tMask, vUv).rgb;
         float isHeat = smoothstep(0.32, 0.68, m.r) * (1.0 - smoothstep(0.3, 0.6, m.b));
         float isLiquid = smoothstep(0.32, 0.68, m.b);
-        float isWaterfall = smoothstep(0.335, 0.39, vUv.y);
+        float isWaterfall = smoothstep(0.33, 0.385, vUv.y);
 
-        // Subtle animated UV flow inside the falling water streams
-        vec2 sampleUv = vUv;
-        if (isLiquid > 0.1 && isWaterfall > 0.1) {
-          float flowT = uTime * (1.8 + uHeat * 2.2);
-          float turb = (vnoise(vec2(vUv.x * 48.0, vUv.y * 18.0 + flowT * 2.6)) - 0.5) * 0.0045;
-          sampleUv.x += turb * isLiquid * isWaterfall;
-        }
+        vec3 baseCol = sampleScene(vUv);
+        vec3 col = baseCol;
 
-        // Base color + smooth 4-frame facial expression blending
-        vec3 col = texture2D(tAlbedo, sampleUv).rgb;
+        // Subtle ambient occlusion on steep depth transitions
+        col *= 1.0 - smoothstep(0.45, 1.0, vSteep) * 0.30;
 
-        // Mask around the mascot face + cracked head furnace so expressions stay razor clean
-        vec2 faceD = (vUv - vec2(0.51, 0.69)) / vec2(0.145, 0.175);
-        float faceRegion = 1.0 - smoothstep(0.75, 1.15, length(faceD));
-
-        if (faceRegion > 0.01) {
-          vec3 faceCol = col;
-          if (uLookDown > 0.01) {
-            faceCol = mix(faceCol, texture2D(tLookDown, sampleUv).rgb, uLookDown);
-          }
-          if (uOverload > 0.01) {
-            faceCol = mix(faceCol, texture2D(tOverload, sampleUv).rgb, uOverload);
-          }
-          if (uBlink > 0.01) {
-            // Blink cleanly overrides eyes even during subtle glances
-            faceCol = mix(faceCol, texture2D(tBlink, sampleUv).rgb, uBlink * (1.0 - uOverload * 0.75));
-          }
-          col = mix(col, faceCol, faceRegion);
-        }
-
-        vec3 N = normalize(texture2D(tNormals, vUv).rgb * 2.0 - 1.0);
-
-        // Subtle ambient occlusion on stretched depth cliffs so transitions look naturally shaded
-        col *= 1.0 - smoothstep(0.45, 1.0, vSteep) * 0.32;
-
-        // --- REALISTIC FALLING WATER & GLOWING POOL (BLUE MASK) ---
+        // --- REALISTIC DUAL-PHASE FLOW-MAP WATER (BLUE MASK) ---
         if (isLiquid > 0.02) {
-          float speed = 2.4 + uHeat * 3.0;
+          float flowRate = 1.15 + uSurge * 1.1;
 
-          // 1) Falling streams: dual-layer stretched downward foam streaks + sparkles
-          vec2 uvFall1 = vec2(vUv.x * 58.0, vUv.y * 14.0 + uTime * speed * 1.45);
-          vec2 uvFall2 = vec2(vUv.x * 92.0 + 3.7, vUv.y * 22.0 + uTime * speed * 2.25);
-          float streak1 = fbm(uvFall1);
-          float streak2 = vnoise(uvFall2);
-          float foam = smoothstep(0.42, 0.84, streak1 * 0.68 + streak2 * 0.45);
-          float glint = pow(smoothstep(0.62, 0.96, streak2), 3.0);
+          if (isWaterfall > 0.05) {
+            // Dual-phase ping-pong UV advection actually moves the painted waterfall downward!
+            float pA = fract(uTime * flowRate);
+            float pB = fract(uTime * flowRate + 0.5);
+            float blend = abs(2.0 * pA - 1.0);
 
-          vec3 fallAdd = mix(vec3(0.15, 0.85, 1.0), vec3(0.88, 0.99, 1.0), foam) * (0.14 + foam * 0.42)
-                       + vec3(0.95, 1.0, 1.0) * glint * 0.38;
+            float flowDist = 0.036;
+            float swayA = (vnoise(vec2(vUv.x * 42.0, vUv.y * 16.0 + uTime * 3.0)) - 0.5) * 0.003;
+            float swayB = (vnoise(vec2(vUv.x * 42.0 + 7.1, vUv.y * 16.0 + uTime * 3.0)) - 0.5) * 0.003;
 
-          // 2) Pool surface: concentric ripples from the 3 waterfall impact points + caustics
-          float dMain = length((vUv - vec2(0.45, 0.30)) * vec2(1.0, 1.55));
-          float dLeft = length((vUv - vec2(0.37, 0.32)) * vec2(1.0, 1.55));
-          float dRight = length((vUv - vec2(0.53, 0.31)) * vec2(1.0, 1.55));
+            // Sampling upward in UV (+y) makes texture detail travel DOWNWARD visually
+            vec2 uvA = vUv + vec2(swayA, pA * flowDist);
+            vec2 uvB = vUv + vec2(swayB, pB * flowDist);
 
-          float rMain = 0.5 + 0.5 * sin(dMain * 115.0 - uTime * (5.2 + uHeat * 4.0));
-          float rLeft = 0.5 + 0.5 * sin(dLeft * 130.0 - uTime * (4.6 + uHeat * 3.5));
-          float rRight = 0.5 + 0.5 * sin(dRight * 130.0 - uTime * (4.8 + uHeat * 3.5));
-          float ripple = (rMain * exp(-dMain * 8.0) + rLeft * exp(-dLeft * 11.0) + rRight * exp(-dRight * 11.0));
+            vec3 wA = sampleWaterSafe(uvA, baseCol);
+            vec3 wB = sampleWaterSafe(uvB, baseCol);
+            vec3 advected = mix(wA, wB, blend);
 
-          float caustic = fbm(vec2(vUv.x * 38.0 + uTime * 0.35, vUv.y * 46.0 - uTime * 0.45));
-          vec3 poolAdd = vec3(0.28, 0.94, 1.0) * (ripple * 0.32 + smoothstep(0.45, 0.82, caustic) * 0.20);
+            // Fine vertical silk foam ribbons rushing down at two speeds
+            float ribbon1 = fbm(vec2(vUv.x * 75.0, vUv.y * 10.0 + uTime * (4.2 + uSurge * 4.5)));
+            float ribbon2 = vnoise(vec2(vUv.x * 120.0 + 4.3, vUv.y * 18.0 + uTime * (6.8 + uSurge * 6.0)));
+            float silk = smoothstep(0.46, 0.85, ribbon1 * 0.65 + ribbon2 * 0.42);
+            float sparkle = pow(smoothstep(0.72, 0.98, ribbon2), 3.0);
 
-          col += mix(poolAdd, fallAdd, isWaterfall) * isLiquid * (1.0 + uHeat * 0.35);
+            // Traveling cyan data-surge wave rushing down the waterfall when + FREE COMPUTE is triggered
+            float waveY = 0.72 - uSurgeWave * 0.46; // Travels from eyes/mouth (0.72) down to pool (0.26)
+            float surgeBand = exp(-pow((vUv.y - waveY) * 14.0, 2.0)) * step(uSurgeWave, 1.25);
+
+            vec3 waterfallCol = advected
+              + vec3(0.75, 0.97, 1.0) * silk * 0.24
+              + vec3(1.0) * sparkle * 0.30
+              + vec3(0.45, 0.96, 1.0) * surgeBand * 0.55;
+
+            col = mix(col, waterfallCol, isLiquid * isWaterfall);
+          }
+
+          if (isWaterfall < 0.95) {
+            // Glowing pool: radial outward flow-map advection from the 3 splash zones + caustics
+            vec2 cMain = vec2(0.45, 0.30);
+            vec2 cLeft = vec2(0.37, 0.32);
+            vec2 cRight = vec2(0.53, 0.31);
+
+            vec2 dir = normalize((vUv - cMain) + vec2(0.0001));
+            float pA = fract(uTime * (0.65 + uSurge * 0.5));
+            float pB = fract(uTime * (0.65 + uSurge * 0.5) + 0.5);
+            float blend = abs(2.0 * pA - 1.0);
+
+            // Sampling inward (-dir) makes ripples travel OUTWARD
+            vec3 pColA = sampleWaterSafe(vUv - dir * pA * 0.014, baseCol);
+            vec3 pColB = sampleWaterSafe(vUv - dir * pB * 0.014, baseCol);
+            vec3 poolAdv = mix(pColA, pColB, blend);
+
+            float dMain = length((vUv - cMain) * vec2(1.0, 1.55));
+            float dLeft = length((vUv - cLeft) * vec2(1.0, 1.55));
+            float dRight = length((vUv - cRight) * vec2(1.0, 1.55));
+
+            float rMain = 0.5 + 0.5 * sin(dMain * 115.0 - uTime * (5.4 + uSurge * 4.5));
+            float rLeft = 0.5 + 0.5 * sin(dLeft * 135.0 - uTime * (4.8 + uSurge * 3.8));
+            float rRight = 0.5 + 0.5 * sin(dRight * 135.0 - uTime * (5.0 + uSurge * 3.8));
+            float ripples = rMain * exp(-dMain * 7.5) + rLeft * exp(-dLeft * 10.5) + rRight * exp(-dRight * 10.5);
+
+            // Expanding pool ring when the data-surge wave hits the pool
+            float poolSurgeR = max(0.0, (uSurgeWave - 0.85) * 0.45);
+            float poolSurgeRing = exp(-pow((dMain - poolSurgeR) * 24.0, 2.0)) * step(0.85, uSurgeWave) * step(uSurgeWave, 1.45);
+
+            // Soft frothy white foam right under the 3 waterfall impacts
+            float foamSplash = (exp(-dMain * 26.0) + exp(-dLeft * 36.0) + exp(-dRight * 36.0))
+                             * (0.65 + 0.35 * vnoise(vUv * 80.0 + uTime * 4.0));
+
+            float caustic = fbm(vec2(vUv.x * 36.0 + uTime * 0.32, vUv.y * 44.0 - uTime * 0.38));
+
+            vec3 poolCol = poolAdv
+              + vec3(0.32, 0.94, 1.0) * (ripples * 0.24 + smoothstep(0.48, 0.84, caustic) * 0.16 + poolSurgeRing * 0.55)
+              + vec3(0.90, 0.99, 1.0) * foamSplash * 0.35;
+
+            col = mix(col, poolCol, isLiquid * (1.0 - isWaterfall));
+          }
         }
 
-        // --- BURNING GPU CORES, LEDS & TINY PHONE SCREENS (RED MASK) ---
+        // --- SUBTLE LIVING GLOW ON GPU CORES, LEDS & SMARTPHONE SCREENS (RED MASK) ---
         if (isHeat > 0.02) {
           float isPhone = 1.0 - smoothstep(0.36, 0.44, vUv.y);
-          float pulse = 0.5 + 0.5 * sin(uTime * (4.8 + uHeat * 12.0) + vUv.y * 28.0 + vUv.x * 19.0);
-          vec3 furnace = mix(vec3(1.0, 0.30, 0.04), vec3(1.0, 0.86, 0.38), uHeat * pulse);
-          vec3 phoneGlow = vec3(0.55, 0.96, 1.0) * (0.45 + 0.55 * pulse);
-          vec3 emissive = mix(furnace, phoneGlow, isPhone);
-          col += emissive * (0.18 + uHeat * 0.85) * isHeat;
-        }
+          float flicker = 0.5 + 0.5 * sin(uTime * (5.0 + uSurge * 9.0) + vUv.x * 41.0 + vUv.y * 33.0);
 
-        // Subtle heat rim glow on 3D normals when overheating
-        if (uHeat > 0.12) {
-          float rim = pow(1.0 - max(N.z, 0.0), 2.3);
-          col += vec3(1.0, 0.28, 0.06) * rim * uHeat * 0.40;
+          // Tiny phones flare bright when a compute surge ripples through the pool!
+          float phoneSurge = smoothstep(0.82, 1.05, uSurgeWave) * (1.0 - smoothstep(1.15, 1.48, uSurgeWave));
+          vec3 phoneGlow = vec3(0.65, 0.97, 1.0) * (0.28 + flicker * 0.35 + phoneSurge * 0.95);
+
+          // Subtle breathing glow on internal GPU furnace & server LEDs (natural, never overblown)
+          vec3 gpuGlow = vec3(1.0, 0.42, 0.10) * (0.12 + flicker * 0.16 + uSurge * 0.28);
+
+          col += mix(gpuGlow, phoneGlow, isPhone) * isHeat;
         }
 
         gl_FragColor = vec4(col, 1.0);
@@ -611,8 +585,8 @@ async function buildDiorama() {
 
     steamUniforms = {
       uTime: { value: 0 },
-      uHeat: { value: 0 },
-      uSize: { value: 14.0 },
+      uSurge: { value: 0 },
+      uSize: { value: 24.0 },
     };
 
     const sMat = new THREE.ShaderMaterial({
@@ -624,23 +598,23 @@ async function buildDiorama() {
         attribute vec3 aColor;
         attribute vec2 aSeed;
         uniform float uTime;
-        uniform float uHeat;
+        uniform float uSurge;
         uniform float uSize;
         varying vec3 vColor;
         varying float vAlpha;
 
         void main() {
           vec3 p = position;
-          float cycle = fract(aSeed.x + uTime * aSeed.y * (0.20 + uHeat * 0.36));
-          p.y += cycle * 0.14;
+          float cycle = fract(aSeed.x + uTime * aSeed.y * (0.20 + uSurge * 0.35));
+          p.y += cycle * 0.15;
           p.x += sin(uTime * 1.6 + aSeed.x * 18.0) * 0.025;
           p.z += cos(uTime * 1.3 + aSeed.x * 14.0) * 0.018;
 
           vec4 mv = modelViewMatrix * vec4(p, 1.0);
           gl_Position = projectionMatrix * mv;
-          gl_PointSize = uSize * (0.75 + cycle * 0.85) * (3.2 / max(-mv.z, 0.5));
+          gl_PointSize = uSize * (0.75 + cycle * 0.9) * (3.2 / max(-mv.z, 0.5));
 
-          vColor = mix(aColor, vec3(1.0, 0.62, 0.40), uHeat * 0.35);
+          vColor = aColor;
           vAlpha = sin(cycle * 3.14159) * 0.32;
         }
       `,
@@ -661,38 +635,112 @@ async function buildDiorama() {
     dioramaGroup.add(new THREE.Points(sGeo, sMat));
   }
 
+  buildFallingDrops();
   buildWaterSplashes();
   buildParticles();
   resize();
   loaderEl.classList.add('hidden');
 }
 
-// --- Realistic Waterfall Splash & Spray Droplets at the 3 Impact Points ---
+// --- Falling Water Droplets Rushing Down the 3 Streams ---
+function buildFallingDrops() {
+  const count = isMobile ? 120 : 180;
+  const startPos = new Float32Array(count * 3);
+  const fallInfo = new Float32Array(count * 3); // x: phase, y: speed, z: fallHeight
+
+  const streams = [
+    { x: -0.05, yTop: 0.14, z: 0.08, h: 0.52, w: 0.055 }, // Main mouth stream
+    { x: -0.15, yTop: 0.27, z: 0.06, h: 0.36, w: 0.025 }, // Left eye stream
+    { x:  0.07, yTop: 0.24, z: 0.06, h: 0.36, w: 0.025 }, // Right eye stream
+    { x: -0.21, yTop: -0.07, z: 0.05, h: 0.27, w: 0.03 }, // Left overflow ledge -> pool
+    { x:  0.06, yTop: -0.11, z: 0.05, h: 0.25, w: 0.03 }, // Right overflow ledge -> pool
+  ];
+
+  for (let i = 0; i < count; i++) {
+    const s = streams[i % streams.length];
+    startPos[i * 3] = s.x + (Math.random() - 0.5) * s.w;
+    startPos[i * 3 + 1] = s.yTop;
+    startPos[i * 3 + 2] = s.z + (Math.random() - 0.5) * 0.025;
+
+    fallInfo[i * 3] = Math.random();
+    fallInfo[i * 3 + 1] = 0.85 + Math.random() * 0.75;
+    fallInfo[i * 3 + 2] = s.h;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(startPos, 3));
+  geo.setAttribute('aFall', new THREE.BufferAttribute(fallInfo, 3));
+
+  dropUniforms = {
+    uTime: { value: 0 },
+    uSurge: { value: 0 },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: dropUniforms,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    vertexShader: /* glsl */ `
+      attribute vec3 aFall;
+      uniform float uTime;
+      uniform float uSurge;
+      varying float vAlpha;
+
+      void main() {
+        float life = fract(aFall.x + uTime * aFall.y * (1.15 + uSurge * 1.1));
+        vec3 p = position;
+        // Gravity-accelerated fall downward
+        p.y -= (life * 0.45 + life * life * 0.55) * aFall.z;
+        p.x -= life * 0.02;
+
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = (3.4 + uSurge * 1.8) * (3.2 / max(-mv.z, 0.5));
+        vAlpha = sin(life * 3.14159) * (0.48 + uSurge * 0.35);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision mediump float;
+      varying float vAlpha;
+      void main() {
+        // Vertically stretched water droplet streak
+        vec2 c = (gl_PointCoord - 0.5) * vec2(2.6, 1.4);
+        float r2 = dot(c, c);
+        if (r2 > 1.0) discard;
+        gl_FragColor = vec4(0.82, 0.99, 1.0, exp(-2.4 * r2) * vAlpha);
+      }
+    `,
+  });
+
+  dioramaGroup.add(new THREE.Points(geo, mat));
+}
+
+// --- Parabolic Waterfall Splash & Mist Droplets ---
 function buildWaterSplashes() {
   const count = isMobile ? 160 : 240;
   const pos = new Float32Array(count * 3);
   const vel = new Float32Array(count * 3);
   const seeds = new Float32Array(count * 2);
 
-  // Impact zones in diorama local space (matching the 3 waterfall hits in albedo.jpg)
   const sources = [
-    { x: -0.09, y: -0.37, z: 0.06, spread: 0.075 }, // Main mouth waterfall -> pool
-    { x: -0.22, y: -0.34, z: 0.04, spread: 0.05 },  // Left eye cascade -> pool
-    { x:  0.06, y: -0.36, z: 0.05, spread: 0.05 },  // Right eye cascade -> pool
-    { x: -0.18, y: -0.08, z: 0.02, spread: 0.035 }, // Left platform ledge splash
-    { x:  0.09, y: -0.12, z: 0.02, spread: 0.035 }, // Right platform ledge splash
+    { x: -0.09, y: -0.37, z: 0.07, spread: 0.075 },
+    { x: -0.22, y: -0.34, z: 0.05, spread: 0.05 },
+    { x:  0.06, y: -0.36, z: 0.06, spread: 0.05 },
+    { x: -0.18, y: -0.08, z: 0.04, spread: 0.035 },
+    { x:  0.09, y: -0.12, z: 0.04, spread: 0.035 },
   ];
 
   for (let i = 0; i < count; i++) {
     const src = sources[i % sources.length];
     pos[i * 3] = src.x + (Math.random() - 0.5) * src.spread;
     pos[i * 3 + 1] = src.y + (Math.random() - 0.5) * 0.02;
-    pos[i * 3 + 2] = src.z + (Math.random() - 0.5) * 0.04;
+    pos[i * 3 + 2] = src.z + (Math.random() - 0.5) * 0.03;
 
     const angle = Math.random() * Math.PI * 2;
-    const radial = 0.03 + Math.random() * 0.08;
+    const radial = 0.03 + Math.random() * 0.085;
     vel[i * 3] = Math.cos(angle) * radial;
-    vel[i * 3 + 1] = 0.08 + Math.random() * 0.14; // Upward bounce
+    vel[i * 3 + 1] = 0.08 + Math.random() * 0.14;
     vel[i * 3 + 2] = Math.sin(angle) * radial;
 
     seeds[i * 2] = Math.random();
@@ -706,8 +754,7 @@ function buildWaterSplashes() {
 
   splashUniforms = {
     uTime: { value: 0 },
-    uHeat: { value: 0 },
-    uSize: { value: 4.5 },
+    uSurge: { value: 0 },
   };
 
   const mat = new THREE.ShaderMaterial({
@@ -719,22 +766,20 @@ function buildWaterSplashes() {
       attribute vec3 aVel;
       attribute vec2 aSeed;
       uniform float uTime;
-      uniform float uHeat;
-      uniform float uSize;
+      uniform float uSurge;
       varying float vAlpha;
 
       void main() {
-        float life = fract(aSeed.x + uTime * aSeed.y * (0.95 + uHeat * 0.75));
+        float life = fract(aSeed.x + uTime * aSeed.y * (0.95 + uSurge * 0.85));
         vec3 p = position;
-        // Parabolic water droplet arc (up then gravity down)
-        p.x += aVel.x * life;
-        p.y += aVel.y * life - 0.18 * life * life;
+        p.x += aVel.x * life * (1.0 + uSurge * 0.45);
+        p.y += aVel.y * life * (1.0 + uSurge * 0.35) - 0.19 * life * life;
         p.z += aVel.z * life;
 
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mv;
-        gl_PointSize = uSize * (1.15 - life * 0.55) * (3.2 / max(-mv.z, 0.5));
-        vAlpha = sin(life * 3.14159) * (0.65 + uHeat * 0.25);
+        gl_PointSize = (5.2 + uSurge * 2.0) * (1.1 - life * 0.55) * (3.2 / max(-mv.z, 0.5));
+        vAlpha = sin(life * 3.14159) * (0.58 + uSurge * 0.30);
       }
     `,
     fragmentShader: /* glsl */ `
@@ -744,8 +789,7 @@ function buildWaterSplashes() {
         vec2 c = gl_PointCoord * 2.0 - 1.0;
         float r2 = dot(c, c);
         if (r2 > 1.0) discard;
-        float soft = exp(-2.5 * r2);
-        gl_FragColor = vec4(0.75, 0.98, 1.0, soft * vAlpha);
+        gl_FragColor = vec4(0.78, 0.98, 1.0, exp(-2.6 * r2) * vAlpha);
       }
     `,
   });
@@ -753,25 +797,25 @@ function buildWaterSplashes() {
   dioramaGroup.add(new THREE.Points(geo, mat));
 }
 
-// --- Atmospheric 3D Particles (GPU Embers & Floating Mist) ---
+// --- Atmospheric Floating Token Motes & GPU Embers ---
 function buildParticles() {
-  const count = isMobile ? 160 : 220;
+  const count = isMobile ? 140 : 200;
   const pos = new Float32Array(count * 3);
   const seeds = new Float32Array(count * 3);
 
   for (let i = 0; i < count; i++) {
-    const isToken = i % 3 === 0 ? 1.0 : 0.0;
+    const isToken = i % 2 === 0 ? 1.0 : 0.0;
     if (isToken > 0.5) {
-      pos[i * 3] = (Math.random() - 0.5) * 0.55 - 0.05;
-      pos[i * 3 + 1] = -0.45 + Math.random() * 0.55;
-      pos[i * 3 + 2] = 0.05 + Math.random() * 0.18;
+      pos[i * 3] = (Math.random() - 0.5) * 0.65 - 0.05;
+      pos[i * 3 + 1] = -0.45 + Math.random() * 0.50;
+      pos[i * 3 + 2] = 0.06 + Math.random() * 0.18;
     } else {
-      pos[i * 3] = (Math.random() - 0.5) * 0.65 + 0.06;
-      pos[i * 3 + 1] = 0.12 + Math.random() * 0.72;
-      pos[i * 3 + 2] = -0.05 + Math.random() * 0.22;
+      pos[i * 3] = (Math.random() - 0.5) * 0.58 + 0.08;
+      pos[i * 3 + 1] = 0.18 + Math.random() * 0.65;
+      pos[i * 3 + 2] = -0.02 + Math.random() * 0.20;
     }
     seeds[i * 3] = Math.random();
-    seeds[i * 3 + 1] = 0.5 + Math.random() * 1.0;
+    seeds[i * 3 + 1] = 0.45 + Math.random() * 0.9;
     seeds[i * 3 + 2] = isToken;
   }
 
@@ -781,8 +825,7 @@ function buildParticles() {
 
   particleUniforms = {
     uTime: { value: 0 },
-    uHeat: { value: 0 },
-    uSize: { value: 4.0 },
+    uSurge: { value: 0 },
   };
 
   const pMat = new THREE.ShaderMaterial({
@@ -793,8 +836,7 @@ function buildParticles() {
     vertexShader: /* glsl */ `
       attribute vec3 aSeed;
       uniform float uTime;
-      uniform float uHeat;
-      uniform float uSize;
+      uniform float uSurge;
       varying float vType;
       varying float vAlpha;
 
@@ -805,20 +847,20 @@ function buildParticles() {
         float isToken = aSeed.z;
         vType = isToken;
 
-        float cycle = fract(phase + uTime * speed * (0.15 + uHeat * 0.30));
+        float cycle = fract(phase + uTime * speed * (0.14 + uSurge * 0.36));
         if (isToken > 0.5) {
-          p.y += cycle * 0.35;
-          p.x += sin(uTime * 2.0 + phase * 25.0) * 0.03;
-          vAlpha = sin(cycle * 3.14159) * (0.45 + uHeat * 0.35);
+          p.y += cycle * (0.35 + uSurge * 0.35);
+          p.x += sin(uTime * 2.0 + phase * 25.0) * 0.035;
+          vAlpha = sin(cycle * 3.14159) * (0.38 + uSurge * 0.55);
         } else {
-          p.y += cycle * (0.48 + uHeat * 0.48);
-          p.x += cos(uTime * 2.6 + phase * 31.0) * 0.055;
-          vAlpha = sin(cycle * 3.14159) * (0.26 + uHeat * 0.74);
+          p.y += cycle * (0.45 + uSurge * 0.45);
+          p.x += cos(uTime * 2.4 + phase * 31.0) * 0.05;
+          vAlpha = sin(cycle * 3.14159) * (0.22 + uSurge * 0.65);
         }
 
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mv;
-        gl_PointSize = uSize * (isToken > 0.5 ? 0.85 : 1.1) * (3.2 / max(-mv.z, 0.5));
+        gl_PointSize = (3.8 + uSurge * 1.4) * (3.2 / max(-mv.z, 0.5));
       }
     `,
     fragmentShader: /* glsl */ `
@@ -827,9 +869,10 @@ function buildParticles() {
       varying float vAlpha;
       void main() {
         vec2 c = gl_PointCoord * 2.0 - 1.0;
-        if (dot(c, c) > 1.0) discard;
+        float r2 = dot(c, c);
+        if (r2 > 1.0) discard;
         vec3 col = vType > 0.5 ? vec3(0.45, 0.95, 1.0) : vec3(1.0, 0.46, 0.14);
-        gl_FragColor = vec4(col, vAlpha);
+        gl_FragColor = vec4(col, exp(-2.2 * r2) * vAlpha);
       }
     `,
   });
@@ -837,10 +880,12 @@ function buildParticles() {
   dioramaGroup.add(new THREE.Points(pGeo, pMat));
 }
 
-// --- Resize ---
+// --- Resize (Native Full HD) ---
 function resize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio, 2);
+
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
@@ -848,38 +893,12 @@ function resize() {
   const fitAspect = Math.min(camera.aspect, 1.0);
   state.baseCamZ = 3.45 / Math.max(fitAspect, 0.56);
 
-  const artShort = isMobile ? 270 : 340;
-  let artW, artH, rtW, rtH;
-  if (state.pixelMode) {
-    if (w < h) {
-      artW = artShort;
-      artH = Math.round((artShort * h) / w);
-    } else {
-      artH = artShort;
-      artW = Math.round((artShort * w) / h);
-    }
-    rtW = artW * 2;
-    rtH = artH * 2;
-  } else {
-    const dpr = Math.min(window.devicePixelRatio, 2);
-    artW = Math.round(w * dpr);
-    artH = Math.round(h * dpr);
-    rtW = artW;
-    rtH = artH;
-  }
-
-  renderTarget.setSize(rtW, rtH);
-  postUniforms.uArtRes.value.set(artW, artH);
-  postUniforms.uTexel.value.set(1 / rtW, 1 / rtH);
-
-  if (steamUniforms) steamUniforms.uSize.value = state.pixelMode ? 16.0 : 25.0;
-  if (splashUniforms) splashUniforms.uSize.value = state.pixelMode ? 4.8 : 5.6;
-  if (particleUniforms) particleUniforms.uSize.value = state.pixelMode ? 4.0 : 4.8;
+  renderTarget.setSize(Math.round(w * dpr), Math.round(h * dpr));
 }
 
 window.addEventListener('resize', resize);
 
-// --- Touch, Pinch-to-Zoom & Mouse Controls (±9.5° sweet spot) ---
+// --- Touch, Pinch-to-Zoom & Mouse Controls ---
 const activePointers = new Map();
 let lastDragX = 0;
 let lastDragY = 0;
@@ -952,7 +971,6 @@ const removePointer = (e) => {
 canvas.addEventListener('pointerup', removePointer);
 canvas.addEventListener('pointercancel', removePointer);
 
-// Desktop wheel zoom
 canvas.addEventListener(
   'wheel',
   (e) => {
@@ -964,25 +982,28 @@ canvas.addEventListener(
   { passive: false }
 );
 
-// Subtle mobile gyroscope parallax
 window.addEventListener('deviceorientation', (e) => {
   if (e.gamma == null || e.beta == null) return;
   state.gyroYaw = THREE.MathUtils.clamp(THREE.MathUtils.degToRad(e.gamma * 0.18), -0.09, 0.09);
   state.gyroPitch = THREE.MathUtils.clamp(THREE.MathUtils.degToRad((e.beta - 45) * 0.14), -0.06, 0.06);
 });
 
-// --- UI Actions ---
-function boostCompute(amount = 0.24) {
-  markInteraction(clock.elapsedTime);
-  state.targetHeat = Math.min(1.08, state.targetHeat + amount);
-  state.kwh += 16.0 + Math.random() * 18.0;
-  if (state.targetHeat >= 0.98) state.glitch = 1.0;
+// --- Compute Surge Action (+ FREE COMPUTE) ---
+function triggerComputeSurge(manual = true) {
+  if (manual) markInteraction(clock.elapsedTime);
+  state.targetSurge = 1.0;
+  state.surgeWave = 0.0; // Launch glowing cyan data-wave down waterfalls -> pool -> smartphones
+  state.kwh += 28.0 + Math.random() * 24.0;
+
+  // Subliminal mask-slip: crisp instantaneous snap into overload.jpg + 1-frame CRT slice
+  state.overloadSnapTimer = 0.28 + Math.random() * 0.14;
+  state.glitch = 0.85;
 }
 
 btnCompute.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   state.holdingCompute = true;
-  boostCompute(0.2);
+  triggerComputeSurge(true);
 });
 window.addEventListener('pointerup', () => {
   state.holdingCompute = false;
@@ -991,49 +1012,60 @@ window.addEventListener('pointercancel', () => {
   state.holdingCompute = false;
 });
 
-btnPixel.addEventListener('click', () => {
-  markInteraction(clock.elapsedTime);
-  state.pixelMode = !state.pixelMode;
-  btnPixel.classList.toggle('active', state.pixelMode);
-  postUniforms.uPixelMode.value = state.pixelMode ? 1.0 : 0.0;
-  resize();
-});
-
-// --- Facial Expression Controller (Natural Blinks, Downward Glances & Overload) ---
+// --- Zero-Fade Snappy Facial Expression Controller ---
+// Swaps gaze (albedo <-> lookdown) ONLY behind a crisp blink so there is ZERO double-exposure fade!
 function updateExpressions(t, dt) {
-  // Blink scheduler
-  if (state.blinkTimer < 0 && t >= state.nextBlinkAt) {
-    state.blinkTimer = 0;
-    state.doubleBlink = Math.random() < 0.25;
+  // 1) Subliminal overload snap takes top priority (instantaneous 100%, no slow fade)
+  if (state.overloadSnapTimer > 0) {
+    state.overloadSnapTimer -= dt;
+    state.activeFaceIndex = 3;
+    if (state.overloadSnapTimer <= 0) {
+      // Crisp 1-frame snap glitch on exit back to sweet smile
+      state.glitch = Math.max(state.glitch, 0.45);
+    }
+    return;
   }
 
-  let targetBlink = 0;
-  if (state.blinkTimer >= 0) {
+  // 2) Trigger periodic blinks (and hide gaze shifts inside them!)
+  if (!state.blinkActive && t >= state.nextBlinkAt) {
+    state.blinkActive = true;
+    state.blinkTimer = 0;
+    state.blinkDuration = 0.125;
+    state.wantGazeToggle = Math.random() < 0.55; // ~55% of blinks shift gaze (camera <-> crowd)
+    state.doubleBlink = !state.wantGazeToggle && Math.random() < 0.25;
+    state.pendingSecondBlink = state.doubleBlink;
+  }
+
+  if (state.blinkActive) {
     state.blinkTimer += dt;
-    const dur = 0.22;
-    if (state.blinkTimer < dur) {
-      targetBlink = Math.sin((state.blinkTimer / dur) * Math.PI);
-    } else if (state.doubleBlink && state.blinkTimer < dur * 2.2) {
-      const t2 = state.blinkTimer - dur * 1.2;
-      targetBlink = t2 > 0 ? Math.sin((t2 / dur) * Math.PI) : 0;
+
+    // Swap gaze cleanly at the midpoint of the closed-eye frame!
+    if (state.wantGazeToggle && state.blinkTimer >= state.blinkDuration * 0.5) {
+      state.gazeState = state.gazeState === 0 ? 1 : 0;
+      state.wantGazeToggle = false;
+    }
+
+    if (state.blinkTimer < state.blinkDuration) {
+      state.activeFaceIndex = 2; // Eyes cleanly shut (100% blink.jpg)
+      return;
+    } else if (state.pendingSecondBlink) {
+      // Short 90ms open gap before second blink
+      if (state.blinkTimer < state.blinkDuration + 0.09) {
+        state.activeFaceIndex = state.gazeState;
+        return;
+      } else {
+        state.pendingSecondBlink = false;
+        state.blinkTimer = 0;
+        state.activeFaceIndex = 2;
+        return;
+      }
     } else {
-      state.blinkTimer = -1;
-      state.nextBlinkAt = t + 2.4 + Math.random() * 3.4;
+      state.blinkActive = false;
+      state.nextBlinkAt = t + 2.3 + Math.random() * 2.8;
     }
   }
-  state.blinkWeight += (targetBlink - state.blinkWeight) * Math.min(1.0, dt * 28.0);
 
-  // Downward glance toward the kneeling crowd
-  if (t >= state.nextLookAt) {
-    state.lookHoldUntil = t + 2.2 + Math.random() * 2.0;
-    state.nextLookAt = state.lookHoldUntil + 3.2 + Math.random() * 3.5;
-  }
-  const wantLookDown = t < state.lookHoldUntil && state.heat < 0.45 ? 1.0 : 0.0;
-  state.lookDownWeight += (wantLookDown - state.lookDownWeight) * Math.min(1.0, dt * 4.5);
-
-  // Overload manic expression ramps in smoothly with heat
-  const wantOverload = THREE.MathUtils.smoothstep(state.heat, 0.35, 0.92);
-  state.overloadWeight += (wantOverload - state.overloadWeight) * Math.min(1.0, dt * 5.0);
+  state.activeFaceIndex = state.gazeState;
 }
 
 // --- Render Loop ---
@@ -1044,7 +1076,6 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
 
-  // Enter cinematic Auto-Capture mode if untouched for IDLE_AUTO_DELAY seconds
   const idleFor = t - state.lastInteraction;
   if (!state.autoMode && !state.holdingCompute && activePointers.size === 0 && idleFor > IDLE_AUTO_DELAY) {
     state.autoMode = true;
@@ -1055,37 +1086,27 @@ function animate() {
   let desiredYaw, desiredPitch, desiredZoom;
 
   if (state.autoMode) {
-    // Seamless 16-second cinematic loop tailored for mobile screen recording
+    // Seamless 14-second cinematic loop for hands-free mobile video capture
     state.autoPhase += dt;
-    const cycle = (state.autoPhase % 16.0) / 16.0; // 0..1
+    const cycle = (state.autoPhase % 14.0) / 14.0;
 
-    // Smooth figure-8 parallax within sweet spot
-    desiredYaw = Math.sin(cycle * Math.PI * 2.0) * THREE.MathUtils.degToRad(7.8);
-    desiredPitch = Math.sin(cycle * Math.PI * 4.0) * THREE.MathUtils.degToRad(3.2);
+    desiredYaw = Math.sin(cycle * Math.PI * 2.0) * THREE.MathUtils.degToRad(7.5);
+    desiredPitch = Math.sin(cycle * Math.PI * 4.0) * THREE.MathUtils.degToRad(3.0);
 
-    // Gentle zoom-in toward mascot face & waterfalls during the overload climax (cycle 0.42..0.82)
-    const zoomWave = Math.sin(Math.max(0, Math.min(1, (cycle - 0.35) / 0.55)) * Math.PI);
+    // Gentle zoom-in around the mid-cycle compute surge
+    const zoomWave = Math.sin(Math.max(0, Math.min(1, (cycle - 0.32) / 0.56)) * Math.PI);
     desiredZoom = 1.0 + zoomWave * 0.34;
 
-    // Automatic heat build-up into maniacal overload & cooldown
-    let autoHeat = 0.0;
-    if (cycle > 0.42 && cycle < 0.76) {
-      autoHeat = THREE.MathUtils.smoothstep(cycle, 0.42, 0.66);
-    } else if (cycle >= 0.76 && cycle < 0.90) {
-      autoHeat = 1.0 - THREE.MathUtils.smoothstep(cycle, 0.76, 0.90);
-    }
-    state.targetHeat = autoHeat;
-    if (cycle > 0.65 && cycle < 0.69) {
-      state.glitch = Math.max(state.glitch, 0.85);
+    // Fire one clean compute surge + subliminal mask-slip per loop
+    if (cycle > 0.56 && cycle < 0.62 && !state.autoSurgeFired) {
+      state.autoSurgeFired = true;
+      triggerComputeSurge(false);
+    } else if (cycle < 0.2) {
+      state.autoSurgeFired = false;
     }
   } else {
-    // Manual interactive mode
-    if (state.holdingCompute) {
-      state.targetHeat = Math.min(1.08, state.targetHeat + dt * 0.55);
-      state.kwh += dt * 115.0;
-      if (state.targetHeat >= 0.98) state.glitch = Math.max(state.glitch, 0.95);
-    } else {
-      state.targetHeat = Math.max(0.0, state.targetHeat - dt * 0.12);
+    if (state.holdingCompute && state.surgeWave > 0.95) {
+      triggerComputeSurge(true);
     }
 
     const idleYaw = Math.sin(t * 0.42) * 0.04;
@@ -1101,13 +1122,21 @@ function animate() {
     desiredZoom = state.targetZoom;
   }
 
-  state.heat += (Math.min(state.targetHeat, 1.0) - state.heat) * Math.min(1.0, dt * 4.5);
-  state.glitch = Math.max(0.0, state.glitch - dt * 1.6);
-  state.kwh += dt * (0.8 + state.heat * 42.0);
+  // Smooth compute-surge decay & traveling wave down waterfalls -> pool -> smartphones
+  state.targetSurge = Math.max(0.0, state.targetSurge - dt * 0.48);
+  state.surge += (state.targetSurge - state.surge) * Math.min(1.0, dt * 7.0);
+  if (state.surgeWave < 1.6) {
+    state.surgeWave += dt * 1.35;
+  }
+  state.glitch = Math.max(0.0, state.glitch - dt * 4.2);
+  state.kwh += dt * (0.9 + state.surge * 65.0);
+
+  // Tiny subtle zoom pulse when a surge fires
+  const surgePush = state.surge * 0.045;
 
   state.yaw += (desiredYaw - state.yaw) * Math.min(1.0, dt * 5.5);
   state.pitch += (desiredPitch - state.pitch) * Math.min(1.0, dt * 5.5);
-  state.zoom += (desiredZoom - state.zoom) * Math.min(1.0, dt * 5.0);
+  state.zoom += (desiredZoom + surgePush - state.zoom) * Math.min(1.0, dt * 5.0);
 
   dioramaGroup.rotation.y = state.yaw;
   dioramaGroup.rotation.x = state.pitch;
@@ -1118,39 +1147,35 @@ function animate() {
 
   if (meshUniforms) {
     meshUniforms.uTime.value = t;
-    meshUniforms.uHeat.value = state.heat;
-    meshUniforms.uBlink.value = state.blinkWeight;
-    meshUniforms.uLookDown.value = state.lookDownWeight;
-    meshUniforms.uOverload.value = state.overloadWeight;
+    meshUniforms.uSurge.value = state.surge;
+    meshUniforms.uSurgeWave.value = state.surgeWave;
+    meshUniforms.uFaceIndex.value = state.activeFaceIndex;
   }
   if (steamUniforms) {
     steamUniforms.uTime.value = t;
-    steamUniforms.uHeat.value = state.heat;
+    steamUniforms.uSurge.value = state.surge;
+  }
+  if (dropUniforms) {
+    dropUniforms.uTime.value = t;
+    dropUniforms.uSurge.value = state.surge;
   }
   if (splashUniforms) {
     splashUniforms.uTime.value = t;
-    splashUniforms.uHeat.value = state.heat;
+    splashUniforms.uSurge.value = state.surge;
   }
   if (particleUniforms) {
     particleUniforms.uTime.value = t;
-    particleUniforms.uHeat.value = state.heat;
+    particleUniforms.uSurge.value = state.surge;
   }
 
   postUniforms.uTime.value = t;
-  postUniforms.uHeat.value = state.heat;
   postUniforms.uGlitch.value = state.glitch;
 
   burnReadout.textContent = `${state.kwh.toFixed(1)} kWh`;
-  const isHot = state.heat > 0.55;
-  heatDot.classList.toggle('hot', isHot);
-  btnCompute.classList.toggle('burning', state.heat > 0.45);
-  if (state.glitch > 0.25) {
-    tierLabel.textContent = 'THERMAL THROTTLE · $0.00';
-  } else if (isHot) {
-    tierLabel.textContent = `OVERCLOCK · ${Math.round(state.heat * 100)}%`;
-  } else {
-    tierLabel.textContent = 'FREE TIER · $0.00';
-  }
+  const surging = state.surge > 0.25;
+  heatDot.classList.toggle('hot', surging);
+  btnCompute.classList.toggle('burning', surging);
+  tierLabel.textContent = surging ? 'SURGE · $0.00' : 'FREE TIER · $0.00';
 
   renderer.setRenderTarget(renderTarget);
   renderer.render(scene, camera);
