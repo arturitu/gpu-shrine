@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '7';
+const VERSION = '8';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -602,44 +602,85 @@ async function buildDiorama() {
   loaderEl.classList.add('hidden');
 }
 
-// --- Realistic Volumetric 3D Smoke (Instanced Billboard Quads) ---
+// --- Realistic Volumetric 3D Smoke (Plain BufferGeometry Quad Batch — 100% bulletproof on mobile) ---
 function buildVolumetricSmoke() {
-  const count = isMobile ? 96 : 126;
-  const basePlane = new THREE.PlaneGeometry(1, 1);
-  const geo = new THREE.InstancedBufferGeometry();
-  geo.setIndex(basePlane.getIndex());
-  geo.setAttribute('position', basePlane.getAttribute('position'));
-  geo.setAttribute('uv', basePlane.getAttribute('uv'));
+  const count = isMobile ? 90 : 120;
 
-  const origins = new Float32Array(count * 3);
-  const meta = new Float32Array(count * 4); // x: phase, y: speed, z: sourceType (0=chimney, 1=head), w: random seed
+  const positions = new Float32Array(count * 4 * 3);
+  const corners = new Float32Array(count * 4 * 2);
+  const uvs = new Float32Array(count * 4 * 2);
+  const meta = new Float32Array(count * 4 * 4);
+  const indices = new Uint16Array(count * 6);
 
   const emitters = [
-    // Chimneys (clear z-offset so smoke billows cleanly in front of chimney mouths)
-    { x: -0.44, y:  0.06, z:  0.12, spread: 0.040, type: 0.0 }, // Left twin chimney stacks
-    { x: -0.54, y: -0.05, z:  0.14, spread: 0.050, type: 0.0 }, // Left fan chiller unit
-    { x:  0.56, y:  0.04, z:  0.12, spread: 0.040, type: 0.0 }, // Right chimney stacks
+    // Chimneys (left stacks, left chiller fans, right stacks)
+    { x: -0.44, y:  0.07, z:  0.14, spread: 0.040, type: 0.0 },
+    { x: -0.54, y: -0.04, z:  0.16, spread: 0.050, type: 0.0 },
+    { x:  0.56, y:  0.05, z:  0.14, spread: 0.040, type: 0.0 },
     // Giant GPU head vents & cracked burning skull
-    { x:  0.10, y:  0.70, z:  0.14, spread: 0.075, type: 1.0 }, // Top cracked skull heatsink
-    { x:  0.09, y:  0.55, z:  0.16, spread: 0.060, type: 1.0 }, // Cracked forehead furnace
-    { x:  0.30, y:  0.48, z:  0.12, spread: 0.055, type: 1.0 }, // Right GPU rack side exhaust
+    { x:  0.10, y:  0.70, z:  0.16, spread: 0.075, type: 1.0 },
+    { x:  0.09, y:  0.55, z:  0.18, spread: 0.060, type: 1.0 },
+    { x:  0.30, y:  0.48, z:  0.14, spread: 0.055, type: 1.0 },
+  ];
+
+  const quadCorners = [
+    [-0.5, -0.5],
+    [ 0.5, -0.5],
+    [-0.5,  0.5],
+    [ 0.5,  0.5],
+  ];
+  const quadUvs = [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+    [1, 1],
   ];
 
   for (let i = 0; i < count; i++) {
     const e = emitters[i % emitters.length];
-    origins[i * 3] = e.x + (Math.random() - 0.5) * e.spread;
-    origins[i * 3 + 1] = e.y + (Math.random() - 0.5) * 0.025;
-    origins[i * 3 + 2] = e.z + (Math.random() - 0.5) * 0.03;
+    const ox = e.x + (Math.random() - 0.5) * e.spread;
+    const oy = e.y + (Math.random() - 0.5) * 0.025;
+    const oz = e.z + (Math.random() - 0.5) * 0.03;
 
-    meta[i * 4] = Math.random();
-    meta[i * 4 + 1] = 0.65 + Math.random() * 0.55;
-    meta[i * 4 + 2] = e.type;
-    meta[i * 4 + 3] = Math.random() * 6.2831;
+    const phase = Math.random();
+    const speed = 0.65 + Math.random() * 0.55;
+    const type = e.type;
+    const seed = Math.random() * 6.2831;
+
+    const vBase = i * 4;
+    for (let c = 0; c < 4; c++) {
+      const vi = vBase + c;
+      positions[vi * 3] = ox;
+      positions[vi * 3 + 1] = oy;
+      positions[vi * 3 + 2] = oz;
+
+      corners[vi * 2] = quadCorners[c][0];
+      corners[vi * 2 + 1] = quadCorners[c][1];
+
+      uvs[vi * 2] = quadUvs[c][0];
+      uvs[vi * 2 + 1] = quadUvs[c][1];
+
+      meta[vi * 4] = phase;
+      meta[vi * 4 + 1] = speed;
+      meta[vi * 4 + 2] = type;
+      meta[vi * 4 + 3] = seed;
+    }
+
+    const iBase = i * 6;
+    indices[iBase] = vBase;
+    indices[iBase + 1] = vBase + 1;
+    indices[iBase + 2] = vBase + 2;
+    indices[iBase + 3] = vBase + 1;
+    indices[iBase + 4] = vBase + 3;
+    indices[iBase + 5] = vBase + 2;
   }
 
-  geo.setAttribute('aOrigin', new THREE.InstancedBufferAttribute(origins, 3));
-  geo.setAttribute('aMeta', new THREE.InstancedBufferAttribute(meta, 4));
-  geo.instanceCount = count;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('aCorner', new THREE.BufferAttribute(corners, 2));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
 
   smokeUniforms = {
     uTime: { value: 0 },
@@ -654,7 +695,7 @@ function buildVolumetricSmoke() {
     side: THREE.DoubleSide,
     blending: THREE.NormalBlending,
     vertexShader: /* glsl */ `
-      attribute vec3 aOrigin;
+      attribute vec2 aCorner;
       attribute vec4 aMeta;
       uniform float uTime;
       uniform float uLoad;
@@ -674,21 +715,18 @@ function buildVolumetricSmoke() {
         float rate = (0.16 + uLoad * 0.24) * speed;
         float life = fract(phase + uTime * rate);
 
-        vec3 center = aOrigin;
+        vec3 center = position;
         float riseH = (isHead > 0.5 ? 0.36 : 0.44) * (1.0 + uLoad * 0.75);
         center.y += life * riseH;
 
-        // Organic turbulent curl & gentle breeze drift
         float drift = (0.055 + uLoad * 0.06) * life;
         center.x += drift + sin(uTime * 1.15 + seed + life * 4.0) * (0.025 + life * 0.045);
         center.z += cos(uTime * 0.95 + seed * 1.3 + life * 3.2) * (0.015 + life * 0.025);
 
-        // World-space puff size (grows smoothly as it rises; bigger & denser under compute load)
         float quadSize = (0.14 + life * 0.28) * (0.92 + uLoad * 0.55);
 
-        // Camera-facing billboard in view space
         vec4 mvCenter = modelViewMatrix * vec4(center, 1.0);
-        mvCenter.xy += position.xy * quadSize;
+        mvCenter.xy += aCorner * quadSize;
         gl_Position = projectionMatrix * mvCenter;
 
         vUv = uv;
@@ -750,12 +788,10 @@ function buildVolumetricSmoke() {
 
         float envelope = smoothstep(0.0, 0.14, vLife) * (1.0 - smoothstep(0.42, 1.0, vLife));
 
-        // Clearly visible wispy steam at idle -> thick billowing exhaust under compute load
         float density = vType > 0.5 ? (0.34 + uLoad * 0.48) : (0.46 + uLoad * 0.42);
         float alpha = clamp(shape * envelope * density, 0.0, 0.78);
         if (alpha < 0.01) discard;
 
-        // Soft cool-gray chimney steam; warm orange underglow on smoke rising from cracked GPU head
         vec3 chimneyCol = mix(vec3(0.76, 0.80, 0.86), vec3(0.42, 0.46, 0.52), vLife);
         vec3 headWarm = mix(vec3(1.0, 0.52, 0.20), vec3(0.52, 0.52, 0.56), smoothstep(0.0, 0.58, vLife));
         vec3 col = vType > 0.5 ? mix(chimneyCol, headWarm, 0.35 + uLoad * 0.55) : chimneyCol;
@@ -1071,7 +1107,7 @@ function resize() {
   camera.updateProjectionMatrix();
 
   const fitAspect = Math.min(camera.aspect, 1.0);
-  state.baseCamZ = 3.45 / Math.max(fitAspect, 0.56);
+  state.baseCamZ = 2.78 / Math.max(fitAspect, 0.62);
 
   renderTarget.setSize(Math.round(w * dpr), Math.round(h * dpr));
 }
@@ -1085,8 +1121,8 @@ let lastDragY = 0;
 let lastPinchDist = 0;
 const MAX_YAW = THREE.MathUtils.degToRad(9.5);
 const MAX_PITCH = THREE.MathUtils.degToRad(6.5);
-const MIN_ZOOM = 0.95;
-const MAX_ZOOM = 2.4;
+const MIN_ZOOM = 0.78;
+const MAX_ZOOM = 2.6;
 
 function markInteraction(nowSec) {
   state.lastInteraction = nowSec;
