@@ -1,15 +1,16 @@
 import * as THREE from 'three';
 
+const VERSION = '2';
 const ASSETS = {
-  albedo: 'assets/albedo.jpg',
-  depth: 'assets/depth.jpg',
-  normals: 'assets/normals.jpg',
-  mask: 'assets/mask.jpg',
+  albedo: `assets/albedo.jpg?v=${VERSION}`,
+  depth: `assets/depth.jpg?v=${VERSION}`,
+  normals: `assets/normals.jpg?v=${VERSION}`,
+  mask: `assets/mask.jpg?v=${VERSION}`,
 };
 
 const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
-const GRID_SIZE = isMobile ? 340 : 420;
-const DEPTH_SCALE = 0.82;
+const MESH_RES = isMobile ? 260 : 340;
+const DEPTH_SCALE = 0.58;
 
 // --- State ---
 const state = {
@@ -46,20 +47,20 @@ const heatDot = document.getElementById('heat-dot');
 // --- Renderer & Scene ---
 const renderer = new THREE.WebGLRenderer({
   canvas,
-  antialias: false,
+  antialias: true,
   powerPreference: 'high-performance',
 });
 renderer.setClearColor(0x050608, 1);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(34, 1, 0.1, 20);
-camera.position.set(0, 0, 3.35);
+const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 20);
+camera.position.set(0, 0, 3.45);
 
-// Offscreen render target for crisp pixel-art post-processing
-let renderTarget = new THREE.WebGLRenderTarget(320, 320, {
-  minFilter: THREE.NearestFilter,
-  magFilter: THREE.NearestFilter,
+// Offscreen render target (2x supersampled in Pixel mode for clean art pixels)
+const renderTarget = new THREE.WebGLRenderTarget(640, 640, {
+  minFilter: THREE.LinearFilter,
+  magFilter: THREE.LinearFilter,
   format: THREE.RGBAFormat,
   depthBuffer: true,
 });
@@ -70,7 +71,8 @@ const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
 const postUniforms = {
   tDiffuse: { value: renderTarget.texture },
-  uResolution: { value: new THREE.Vector2(320, 320) },
+  uArtRes: { value: new THREE.Vector2(320, 320) },
+  uTexel: { value: new THREE.Vector2(1 / 640, 1 / 640) },
   uTime: { value: 0 },
   uPixelMode: { value: 1.0 },
   uThermal: { value: 0.0 },
@@ -92,7 +94,8 @@ const postMaterial = new THREE.ShaderMaterial({
   fragmentShader: /* glsl */ `
     precision highp float;
     uniform sampler2D tDiffuse;
-    uniform vec2 uResolution;
+    uniform vec2 uArtRes;
+    uniform vec2 uTexel;
     uniform float uTime;
     uniform float uPixelMode;
     uniform float uThermal;
@@ -139,70 +142,65 @@ const postMaterial = new THREE.ShaderMaterial({
       return fract(sin(p * 127.1) * 43758.5453123);
     }
 
+    vec3 sampleClean(vec2 uv) {
+      if (uPixelMode > 0.5) {
+        // Snap to art pixel grid & 2x2 supersample to eliminate aliasing
+        vec2 cell = (floor(uv * uArtRes) + 0.5) / uArtRes;
+        vec2 o = uTexel * 0.5;
+        vec3 s0 = texture2D(tDiffuse, cell + vec2(-o.x, -o.y)).rgb;
+        vec3 s1 = texture2D(tDiffuse, cell + vec2( o.x, -o.y)).rgb;
+        vec3 s2 = texture2D(tDiffuse, cell + vec2(-o.x,  o.y)).rgb;
+        vec3 s3 = texture2D(tDiffuse, cell + vec2( o.x,  o.y)).rgb;
+        return (s0 + s1 + s2 + s3) * 0.25;
+      }
+      return texture2D(tDiffuse, uv).rgb;
+    }
+
     void main() {
       vec2 uv = vUv;
 
       // Thermal-throttle horizontal glitch shear
       if (uGlitch > 0.01) {
-        float row = floor(uv.y * 42.0);
+        float row = floor(uv.y * 44.0);
         float rnd = hash11(row + floor(uTime * 18.0));
         if (rnd > 0.78) {
-          uv.x += (rnd - 0.89) * 0.16 * uGlitch;
+          uv.x += (rnd - 0.89) * 0.15 * uGlitch;
         }
       }
 
-      // Snap to low-res pixel grid when Pixel mode is active
-      vec2 sampleUv = uv;
-      if (uPixelMode > 0.5) {
-        sampleUv = (floor(uv * uResolution) + 0.5) / uResolution;
-      }
+      vec3 col = sampleClean(uv);
 
       // Subtle chromatic aberration on heat/glitch
-      float ca = (0.0012 * uHeat + 0.006 * uGlitch);
-      vec4 tex = texture2D(tDiffuse, sampleUv);
-      vec3 col = tex.rgb;
+      float ca = (0.0010 * uHeat + 0.005 * uGlitch);
       if (ca > 0.0005) {
-        col.r = texture2D(tDiffuse, sampleUv + vec2(ca, 0.0)).r;
-        col.b = texture2D(tDiffuse, sampleUv - vec2(ca, 0.0)).b;
+        col.r = sampleClean(uv + vec2(ca, 0.0)).r;
+        col.b = sampleClean(uv - vec2(ca, 0.0)).b;
       }
 
-      // Pixel-art crisp outline + ordered dithering & color quantization
+      // Clean pixel-art palette quantization with gentle Bayer dithering
       if (uPixelMode > 0.5) {
-        vec2 px = 1.0 / uResolution;
-        float cL = dot(col, vec3(0.299, 0.587, 0.114));
-        float nL = dot(texture2D(tDiffuse, sampleUv + vec2(0.0, px.y)).rgb, vec3(0.299, 0.587, 0.114));
-        float sL = dot(texture2D(tDiffuse, sampleUv - vec2(0.0, px.y)).rgb, vec3(0.299, 0.587, 0.114));
-        float eL = dot(texture2D(tDiffuse, sampleUv + vec2(px.x, 0.0)).rgb, vec3(0.299, 0.587, 0.114));
-        float wL = dot(texture2D(tDiffuse, sampleUv - vec2(px.x, 0.0)).rgb, vec3(0.299, 0.587, 0.114));
-        float edge = abs(cL - nL) + abs(cL - sL) + abs(cL - eL) + abs(cL - wL);
-
-        // Darken crisp silhouettes slightly
-        col *= 1.0 - smoothstep(0.28, 0.65, edge) * 0.35;
-
-        // Bayer 4x4 ordered dithering into rich 24-level retro palette
-        float dither = (bayer4(uv * uResolution) - 0.5) * 0.045;
-        float levels = mix(22.0, 14.0, uHeat * 0.5);
+        float dither = (bayer4(uv * uArtRes) - 0.5) * 0.032;
+        float levels = mix(24.0, 16.0, uHeat * 0.45);
         col = floor(clamp(col + dither, 0.0, 1.0) * levels + 0.5) / levels;
       }
 
       // Thermal vision mode or finger X-ray lens
       float lum = dot(col, vec3(0.299, 0.587, 0.114));
-      float aspect = uResolution.x / max(uResolution.y, 1.0);
+      float aspect = uArtRes.x / max(uArtRes.y, 1.0);
       vec2 dPtr = (uv - uPointer) * vec2(aspect, 1.0);
       float lens = 1.0 - smoothstep(0.11, 0.19, length(dPtr));
       float thermalMix = max(uThermal, uPointerActive * lens * (0.28 + 0.72 * uHeat));
 
-      if (thermalMix > 0.01 && lum > 0.03) {
-        float heatSignal = clamp(lum * 1.15 + uHeat * 0.32 + col.r * 0.35 - col.b * 0.15, 0.0, 1.0);
+      if (thermalMix > 0.01 && lum > 0.025) {
+        float heatSignal = clamp(lum * 1.15 + uHeat * 0.30 + col.r * 0.35 - col.b * 0.15, 0.0, 1.0);
         vec3 tCol = thermalRamp(heatSignal);
-        // Subtle scanlines inside thermal view
-        float scan = 0.92 + 0.08 * sin(uv.y * uResolution.y * 3.14159);
+        float scan = 0.93 + 0.07 * sin(uv.y * uArtRes.y * 3.14159);
         col = mix(col, tCol * scan, thermalMix);
       }
 
       // Subtle vignette
       vec2 vig = uv - 0.5;
-      col *= 1.0 - dot(vig, vig) * 0.32;
+      col *= 1.0 - dot(vig, vig) * 0.25;
 
       gl_FragColor = vec4(col, 1.0);
     }
@@ -211,278 +209,300 @@ const postMaterial = new THREE.ShaderMaterial({
 
 postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMaterial));
 
-// --- Helper: load image to ImageData ---
-function loadImageData(src, size) {
+// --- Helpers ---
+function loadImage(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = size;
-      c.height = size;
-      const ctx = c.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(img, 0, 0, size, size);
-      resolve(ctx.getImageData(0, 0, size, size).data);
-    };
+    img.onload = () => resolve(img);
     img.onerror = reject;
     img.src = src;
   });
 }
 
-// --- Splat Diorama Builder ---
-let splatUniforms = null;
+function getGridPixels(img, size) {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, size, size);
+  return ctx.getImageData(0, 0, size, size).data;
+}
+
+// Edge-preserving bilateral filter on depth to remove JPEG ripples while keeping sharp silhouettes
+function smoothDepth(rawDepth, size) {
+  const out = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const cIdx = y * size + x;
+      const d0 = rawDepth[cIdx];
+      if (d0 < 0.03) {
+        out[cIdx] = d0;
+        continue;
+      }
+      let sum = 0;
+      let wSum = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = Math.max(0, Math.min(size - 1, y + dy));
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = Math.max(0, Math.min(size - 1, x + dx));
+          const dn = rawDepth[ny * size + nx];
+          if (dn < 0.03) continue;
+          const diff = Math.abs(dn - d0);
+          const w = Math.exp(-(diff * diff) * 180.0);
+          sum += dn * w;
+          wSum += w;
+        }
+      }
+      out[cIdx] = wSum > 0 ? sum / wSum : d0;
+    }
+  }
+  return out;
+}
+
+// --- Diorama Builder (Solid Depth-Displaced Mesh + Floating Steam Splats + Particles) ---
+let meshUniforms = null;
+let steamUniforms = null;
 let particleUniforms = null;
 const dioramaGroup = new THREE.Group();
 scene.add(dioramaGroup);
 
 async function buildDiorama() {
-  const [albedoData, depthData, normalData, maskData] = await Promise.all([
-    loadImageData(ASSETS.albedo, GRID_SIZE),
-    loadImageData(ASSETS.depth, GRID_SIZE),
-    loadImageData(ASSETS.normals, GRID_SIZE),
-    loadImageData(ASSETS.mask, GRID_SIZE),
+  const [albedoImg, depthImg, normalImg, maskImg] = await Promise.all([
+    loadImage(ASSETS.albedo),
+    loadImage(ASSETS.depth),
+    loadImage(ASSETS.normals),
+    loadImage(ASSETS.mask),
   ]);
 
-  const positions = [];
-  const colors = [];
-  const normals = [];
-  const masks = [];
-  const uvs = [];
-  const sizes = [];
-
-  const getDepth = (x, y) => {
-    const cx = Math.max(0, Math.min(GRID_SIZE - 1, x));
-    const cy = Math.max(0, Math.min(GRID_SIZE - 1, y));
-    return depthData[(cy * GRID_SIZE + cx) * 4] / 255.0;
+  // Full 1024x1024 GPU textures for crisp detail
+  const makeTex = (img, srgb = false) => {
+    const tex = new THREE.Texture(img);
+    tex.needsUpdate = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = true;
+    if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
   };
 
-  for (let y = 0; y < GRID_SIZE; y++) {
-    for (let x = 0; x < GRID_SIZE; x++) {
-      const i = (y * GRID_SIZE + x) * 4;
-      const r = albedoData[i] / 255.0;
-      const g = albedoData[i + 1] / 255.0;
-      const b = albedoData[i + 2] / 255.0;
-      const lum = r * 0.299 + g * 0.587 + b * 0.114;
+  const albedoTex = makeTex(albedoImg, false);
+  const normalTex = makeTex(normalImg, false);
+  const maskTex = makeTex(maskImg, false);
 
-      const mR = maskData[i] / 255.0;
-      const mG = maskData[i + 1] / 255.0;
-      const mB = maskData[i + 2] / 255.0;
+  const depthRGBA = getGridPixels(depthImg, MESH_RES);
+  const maskRGBA = getGridPixels(maskImg, MESH_RES);
+  const albedoRGBA = getGridPixels(albedoImg, MESH_RES);
 
-      let d = depthData[i] / 255.0;
-      const isSteam = mG > 0.35 && y < GRID_SIZE * 0.55;
+  const rawDepth = new Float32Array(MESH_RES * MESH_RES);
+  for (let i = 0; i < MESH_RES * MESH_RES; i++) {
+    rawDepth[i] = depthRGBA[i * 4] / 255.0;
+  }
+  const depth = smoothDepth(rawDepth, MESH_RES);
 
-      // Skip pure empty black background (keep steam plumes)
-      if (d < 0.035 && !isSteam) continue;
-      if (lum < 0.025 && d < 0.07 && !isSteam) continue;
+  // 1. Build solid depth-displaced mesh (cut triangles cleanly at sharp silhouettes)
+  const vertexCount = MESH_RES * MESH_RES;
+  const positions = new Float32Array(vertexCount * 3);
+  const uvs = new Float32Array(vertexCount * 2);
+  const masks = new Float32Array(vertexCount * 3);
 
-      if (isSteam && d < 0.12) {
-        d = 0.36; // Place steam around cooling-tower depth
-      }
+  const steamPos = [];
+  const steamCol = [];
+  const steamSeed = [];
 
-      // Detect depth jump to avoid flying-pixel bridges
-      const dR = getDepth(x + 1, y);
-      const dD = getDepth(x, y + 1);
-      const grad = Math.abs(d - dR) + Math.abs(d - dD);
-      if (grad > 0.24 && !isSteam) continue;
+  for (let y = 0; y < MESH_RES; y++) {
+    for (let x = 0; x < MESH_RES; x++) {
+      const idx = y * MESH_RES + x;
+      const u = x / (MESH_RES - 1);
+      const v = 1.0 - y / (MESH_RES - 1);
+      const d = depth[idx];
 
-      const u = x / (GRID_SIZE - 1);
-      const v = 1.0 - y / (GRID_SIZE - 1);
-
-      // Perspective-friendly 3D placement
-      const px = (u - 0.5) * 1.92;
-      const py = (v - 0.5) * 1.92;
+      const px = (u - 0.5) * 1.94;
+      const py = (v - 0.5) * 1.94;
       const pz = (d - 0.45) * DEPTH_SCALE;
 
-      // Decode camera-space normal
-      let nx = (normalData[i] / 255.0) * 2.0 - 1.0;
-      let ny = (normalData[i + 1] / 255.0) * 2.0 - 1.0;
-      let nz = (normalData[i + 2] / 255.0) * 2.0 - 1.0;
-      const nLen = Math.hypot(nx, ny, nz) || 1.0;
-      nx /= nLen;
-      ny /= nLen;
-      nz /= nLen;
+      positions[idx * 3] = px;
+      positions[idx * 3 + 1] = py;
+      positions[idx * 3 + 2] = pz;
 
-      positions.push(px, py, pz);
-      colors.push(r, g, b);
-      normals.push(nx, ny, nz);
-      masks.push(mR, mG, mB);
-      uvs.push(u, v);
+      uvs[idx * 2] = u;
+      uvs[idx * 2 + 1] = v;
 
-      // Slightly larger splats on continuous surfaces, tighter on edges
-      const edgeTighten = Math.max(0.65, 1.0 - grad * 2.2);
-      const steamBoost = isSteam ? 1.45 : 1.0;
-      sizes.push(edgeTighten * steamBoost);
+      const mR = maskRGBA[idx * 4] / 255.0;
+      const mG = maskRGBA[idx * 4 + 1] / 255.0;
+      const mB = maskRGBA[idx * 4 + 2] / 255.0;
+      masks[idx * 3] = mR;
+      masks[idx * 3 + 1] = mG;
+      masks[idx * 3 + 2] = mB;
+
+      // Collect floating steam splats from upper green mask
+      if (mG > 0.35 && y < MESH_RES * 0.52 && (x % 2 === 0 && y % 2 === 0)) {
+        const sr = albedoRGBA[idx * 4] / 255.0;
+        const sg = albedoRGBA[idx * 4 + 1] / 255.0;
+        const sb = albedoRGBA[idx * 4 + 2] / 255.0;
+        const lum = sr * 0.3 + sg * 0.59 + sb * 0.11;
+        if (lum > 0.04) {
+          steamPos.push(px, py, (0.34 - 0.45) * DEPTH_SCALE);
+          steamCol.push(sr, sg, sb);
+          steamSeed.push(Math.random(), 0.6 + Math.random() * 0.8);
+        }
+      }
     }
   }
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('aColor', new THREE.Float32BufferAttribute(colors, 3));
-  geo.setAttribute('aNormal', new THREE.Float32BufferAttribute(normals, 3));
-  geo.setAttribute('aMask', new THREE.Float32BufferAttribute(masks, 3));
-  geo.setAttribute('aUv', new THREE.Float32BufferAttribute(uvs, 2));
-  geo.setAttribute('aSize', new THREE.Float32BufferAttribute(sizes, 1));
+  const indices = [];
+  const BG_THRESH = 0.032;
+  const TEAR_THRESH = 0.145;
 
-  splatUniforms = {
+  for (let y = 0; y < MESH_RES - 1; y++) {
+    for (let x = 0; x < MESH_RES - 1; x++) {
+      const a = y * MESH_RES + x;
+      const b = a + 1;
+      const c = a + MESH_RES;
+      const dIdx = c + 1;
+
+      const da = depth[a];
+      const db = depth[b];
+      const dc = depth[c];
+      const dd = depth[dIdx];
+
+      // Triangle 1: a, c, b
+      if (da > BG_THRESH && db > BG_THRESH && dc > BG_THRESH) {
+        const dMax = Math.max(da, db, dc);
+        const dMin = Math.min(da, db, dc);
+        if (dMax - dMin < TEAR_THRESH) {
+          indices.push(a, c, b);
+        }
+      }
+      // Triangle 2: b, c, d
+      if (db > BG_THRESH && dc > BG_THRESH && dd > BG_THRESH) {
+        const dMax = Math.max(db, dc, dd);
+        const dMin = Math.min(db, dc, dd);
+        if (dMax - dMin < TEAR_THRESH) {
+          indices.push(b, c, dIdx);
+        }
+      }
+    }
+  }
+
+  const meshGeo = new THREE.BufferGeometry();
+  meshGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  meshGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  meshGeo.setAttribute('aMask', new THREE.BufferAttribute(masks, 3));
+  meshGeo.setIndex(indices);
+
+  meshUniforms = {
+    tAlbedo: { value: albedoTex },
+    tNormals: { value: normalTex },
+    tMask: { value: maskTex },
     uTime: { value: 0 },
     uHeat: { value: 0 },
-    uBaseSize: { value: 5.0 },
-    uLightPos: { value: new THREE.Vector3(0.0, 0.2, 1.4) },
-    uPixelMode: { value: 1.0 },
+    uLightPos: { value: new THREE.Vector3(0.0, 0.2, 1.5) },
   };
 
-  const splatMat = new THREE.ShaderMaterial({
-    uniforms: splatUniforms,
-    transparent: false,
-    depthTest: true,
-    depthWrite: true,
+  const meshMat = new THREE.ShaderMaterial({
+    uniforms: meshUniforms,
+    side: THREE.DoubleSide,
     vertexShader: /* glsl */ `
-      attribute vec3 aColor;
-      attribute vec3 aNormal;
       attribute vec3 aMask;
-      attribute vec2 aUv;
-      attribute float aSize;
-
       uniform float uTime;
       uniform float uHeat;
-      uniform float uBaseSize;
 
-      varying vec3 vColor;
-      varying vec3 vNormal;
-      varying vec3 vMask;
       varying vec2 vUv;
       varying vec3 vWorldPos;
-
-      float hash(vec2 p) {
-        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-      }
 
       void main() {
         vec3 pos = position;
         float t = uTime;
 
-        // Clean channel isolation from RGB mask
         float isHeat = smoothstep(0.35, 0.7, aMask.r) * (1.0 - smoothstep(0.3, 0.6, aMask.b));
         float isWind = smoothstep(0.35, 0.7, aMask.g);
         float isLiquid = smoothstep(0.35, 0.7, aMask.b);
 
-        // 1. BLUE MASK: Cyan liquid compute waterfall & pool ripples
+        // BLUE MASK: Liquid waterfall & pool surface motion
         if (isLiquid > 0.05) {
-          float isWaterfall = smoothstep(0.33, 0.42, aUv.y);
-          float flowSpeed = 4.5 + uHeat * 7.0;
-          // Waterfall ripples pouring downward
-          float fallWave = sin(aUv.y * 55.0 + t * flowSpeed + aUv.x * 14.0);
-          pos.z += fallWave * 0.012 * isWaterfall * isLiquid;
-          pos.x += cos(aUv.y * 38.0 + t * flowSpeed * 0.7) * 0.004 * isWaterfall * isLiquid;
+          float isWaterfall = smoothstep(0.33, 0.42, uv.y);
+          float speed = 5.0 + uHeat * 7.5;
+          pos.z += sin(uv.y * 55.0 + t * speed + uv.x * 16.0) * 0.008 * isWaterfall * isLiquid;
 
-          // Pool concentric ripples
-          float poolDist = length(aUv - vec2(0.45, 0.30));
-          float poolWave = sin(poolDist * 95.0 - t * (3.5 + uHeat * 4.0));
-          pos.y += poolWave * 0.006 * (1.0 - isWaterfall) * isLiquid;
+          float poolDist = length(uv - vec2(0.45, 0.30));
+          pos.y += sin(poolDist * 90.0 - t * (3.8 + uHeat * 4.5)) * 0.004 * (1.0 - isWaterfall) * isLiquid;
         }
 
-        // 2. GREEN MASK: Rising steam plumes (top) & swaying roots/cables (bottom)
+        // GREEN MASK (bottom roots & cables): gentle breeze sway
         if (isWind > 0.05) {
-          float isSteam = smoothstep(0.45, 0.55, aUv.y);
-          // Steam billows upward and drifts
-          float rise = mod(t * (0.28 + uHeat * 0.45) + hash(aUv * 9.0), 1.0);
-          pos.y += isSteam * rise * 0.085 * isWind;
-          pos.x += isSteam * sin(t * 2.2 + aUv.y * 18.0) * 0.022 * isWind;
-          pos.z += isSteam * cos(t * 1.7 + aUv.x * 16.0) * 0.018 * isWind;
-
-          // Hanging roots & cables sway gently in the breeze
-          float sway = sin(t * 2.0 + pos.x * 6.0) * 0.018 * (1.0 - isSteam) * isWind;
-          pos.x += sway;
-          pos.z += cos(t * 1.6 + pos.x * 5.0) * 0.010 * (1.0 - isSteam) * isWind;
+          float isRoots = 1.0 - smoothstep(0.42, 0.50, uv.y);
+          pos.x += sin(t * 2.1 + pos.x * 6.0) * 0.014 * isRoots * isWind;
+          pos.z += cos(t * 1.7 + pos.x * 5.0) * 0.008 * isRoots * isWind;
         }
 
-        // 3. RED MASK: Thermal shimmer & vibration on burning GPU cores
-        if (isHeat > 0.05 && uHeat > 0.05) {
-          float jitter = sin(t * 36.0 + pos.y * 90.0 + pos.x * 70.0);
-          pos.z += jitter * 0.008 * uHeat * isHeat;
-          pos.x += cos(t * 29.0 + pos.y * 80.0) * 0.004 * uHeat * isHeat;
+        // RED MASK: subtle thermal vibration on burning GPU cores
+        if (isHeat > 0.05 && uHeat > 0.1) {
+          pos.z += sin(t * 32.0 + pos.y * 80.0) * 0.005 * uHeat * isHeat;
         }
 
         vec4 worldPos = modelMatrix * vec4(pos, 1.0);
-        vec4 mvPosition = viewMatrix * worldPos;
-        gl_Position = projectionMatrix * mvPosition;
-
-        // Perspective-scaled splat size
-        float perspectiveScale = 3.35 / max(-mvPosition.z, 0.5);
-        gl_PointSize = clamp(uBaseSize * aSize * perspectiveScale, 1.5, 22.0);
-
-        vColor = aColor;
-        vNormal = normalize(normalMatrix * aNormal);
-        vMask = vec3(isHeat, isWind, isLiquid);
-        vUv = aUv;
         vWorldPos = worldPos.xyz;
+        vUv = uv;
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
       }
     `,
     fragmentShader: /* glsl */ `
       precision highp float;
 
+      uniform sampler2D tAlbedo;
+      uniform sampler2D tNormals;
+      uniform sampler2D tMask;
       uniform float uTime;
       uniform float uHeat;
       uniform vec3 uLightPos;
-      uniform float uPixelMode;
 
-      varying vec3 vColor;
-      varying vec3 vNormal;
-      varying vec3 vMask;
       varying vec2 vUv;
       varying vec3 vWorldPos;
 
       void main() {
-        // Elliptical surfel foreshortening oriented by view-space normal
-        vec2 c = gl_PointCoord * 2.0 - 1.0;
-        vec2 nXY = vNormal.xy;
-        float tilt = clamp(length(nXY), 0.0, 0.72);
-        vec2 tangent = tilt > 0.001 ? nXY / tilt : vec2(1.0, 0.0);
-        float along = dot(c, tangent);
-        float across = dot(c, vec2(-tangent.y, tangent.x));
-        float squash = 1.0 / (1.0 - tilt * 0.42);
-        float r2 = (along * squash) * (along * squash) + across * across;
+        vec3 col = texture2D(tAlbedo, vUv).rgb;
+        vec3 nRaw = texture2D(tNormals, vUv).rgb * 2.0 - 1.0;
+        vec3 N = normalize(nRaw);
+        vec3 m = texture2D(tMask, vUv).rgb;
 
-        // Crisp Gaussian/surfel falloff
-        float alpha = exp(-2.4 * r2);
-        if (r2 > 1.0 || alpha < 0.22) discard;
+        float isHeat = smoothstep(0.32, 0.68, m.r) * (1.0 - smoothstep(0.3, 0.6, m.b));
+        float isLiquid = smoothstep(0.32, 0.68, m.b);
 
-        vec3 col = vColor;
-        vec3 N = normalize(vNormal);
-
-        // Interactive dynamic spotlight using 3D surface normals
+        // Dynamic interactive spotlight using high-res 1024x1024 surface normals
         vec3 L = normalize(uLightPos - vWorldPos);
         float diff = max(dot(N, L), 0.0);
         vec3 V = vec3(0.0, 0.0, 1.0);
         vec3 H = normalize(L + V);
-        float spec = pow(max(dot(N, H), 0.0), 20.0);
+        float spec = pow(max(dot(N, H), 0.0), 22.0);
 
-        vec3 lightTint = mix(vec3(0.65, 0.95, 1.0), vec3(1.0, 0.42, 0.18), uHeat);
-        col = col * (0.86 + diff * (0.28 + uHeat * 0.22)) + lightTint * spec * (0.09 + uHeat * 0.16);
+        vec3 lightTint = mix(vec3(0.62, 0.94, 1.0), vec3(1.0, 0.44, 0.18), uHeat);
+        col = col * (0.88 + diff * (0.24 + uHeat * 0.22)) + lightTint * spec * (0.08 + uHeat * 0.15);
 
-        // BLUE MASK: Animated glowing cyan liquid compute
-        if (vMask.z > 0.05) {
+        // BLUE MASK: Animated glowing cyan liquid compute streaks & caustics
+        if (isLiquid > 0.02) {
           float isWaterfall = smoothstep(0.33, 0.42, vUv.y);
-          float streak = 0.5 + 0.5 * sin(vUv.y * 70.0 + uTime * (6.0 + uHeat * 8.0) + vUv.x * 22.0);
-          float shimmer = mix(0.5 + 0.5 * sin(uTime * 4.0 + vUv.x * 30.0), streak, isWaterfall);
-          vec3 cyanGlow = mix(vec3(0.25, 0.92, 1.0), vec3(0.75, 0.98, 1.0), shimmer);
-          col += cyanGlow * (0.14 + shimmer * 0.22 + uHeat * 0.18) * vMask.z;
+          float fallFlow = 0.5 + 0.5 * sin(vUv.y * 85.0 + uTime * (6.5 + uHeat * 8.5) + sin(vUv.x * 32.0) * 1.5);
+          float poolCaustic = 0.5 + 0.5 * sin(length(vUv - vec2(0.45, 0.30)) * 95.0 - uTime * (4.0 + uHeat * 5.0));
+          float shimmer = mix(poolCaustic, fallFlow, isWaterfall);
+          vec3 cyanGlow = mix(vec3(0.22, 0.92, 1.0), vec3(0.80, 0.98, 1.0), shimmer);
+          col += cyanGlow * (0.10 + shimmer * 0.24 + uHeat * 0.18) * isLiquid;
         }
 
-        // RED MASK: Burning GPU cores, server LEDs & phone screens
-        if (vMask.x > 0.05) {
+        // RED MASK: Burning GPU cores, server LEDs & flickering tiny phone screens
+        if (isHeat > 0.02) {
           float isPhone = 1.0 - smoothstep(0.36, 0.44, vUv.y);
-          float pulse = 0.5 + 0.5 * sin(uTime * (4.0 + uHeat * 11.0) + vUv.y * 24.0 + vUv.x * 17.0);
-          vec3 furnace = mix(vec3(1.0, 0.34, 0.05), vec3(1.0, 0.82, 0.35), uHeat * pulse);
-          vec3 phoneGlow = vec3(0.55, 0.95, 1.0) * (0.4 + 0.6 * pulse);
+          float pulse = 0.5 + 0.5 * sin(uTime * (4.5 + uHeat * 11.0) + vUv.y * 28.0 + vUv.x * 19.0);
+          vec3 furnace = mix(vec3(1.0, 0.32, 0.05), vec3(1.0, 0.85, 0.35), uHeat * pulse);
+          vec3 phoneGlow = vec3(0.55, 0.96, 1.0) * (0.45 + 0.55 * pulse);
           vec3 emissive = mix(furnace, phoneGlow, isPhone);
-          col += emissive * (0.22 + uHeat * 0.85) * vMask.x;
+          col += emissive * (0.20 + uHeat * 0.90) * isHeat;
         }
 
-        // Global subtle heat tint on the shrine when overheating
-        if (uHeat > 0.15) {
+        // Warm thermal rim glow as the shrine overheats
+        if (uHeat > 0.12) {
           float rim = pow(1.0 - max(N.z, 0.0), 2.2);
-          col += vec3(1.0, 0.26, 0.06) * rim * uHeat * 0.45;
+          col += vec3(1.0, 0.28, 0.06) * rim * uHeat * 0.45;
         }
 
         gl_FragColor = vec4(col, 1.0);
@@ -490,32 +510,88 @@ async function buildDiorama() {
     `,
   });
 
-  const splatPoints = new THREE.Points(geo, splatMat);
-  dioramaGroup.add(splatPoints);
+  dioramaGroup.add(new THREE.Mesh(meshGeo, meshMat));
+
+  // 2. Soft billowing 3D Gaussian splats for the rising steam plumes
+  if (steamPos.length > 0) {
+    const sGeo = new THREE.BufferGeometry();
+    sGeo.setAttribute('position', new THREE.Float32BufferAttribute(steamPos, 3));
+    sGeo.setAttribute('aColor', new THREE.Float32BufferAttribute(steamCol, 3));
+    sGeo.setAttribute('aSeed', new THREE.Float32BufferAttribute(steamSeed, 2));
+
+    steamUniforms = {
+      uTime: { value: 0 },
+      uHeat: { value: 0 },
+      uSize: { value: 14.0 },
+    };
+
+    const sMat = new THREE.ShaderMaterial({
+      uniforms: steamUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      vertexShader: /* glsl */ `
+        attribute vec3 aColor;
+        attribute vec2 aSeed;
+        uniform float uTime;
+        uniform float uHeat;
+        uniform float uSize;
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          vec3 p = position;
+          float cycle = fract(aSeed.x + uTime * aSeed.y * (0.22 + uHeat * 0.38));
+          p.y += cycle * 0.13;
+          p.x += sin(uTime * 1.8 + aSeed.x * 18.0) * 0.025;
+          p.z += cos(uTime * 1.4 + aSeed.x * 14.0) * 0.02;
+
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          gl_Position = projectionMatrix * mv;
+          gl_PointSize = uSize * (0.8 + cycle * 0.8) * (3.2 / max(-mv.z, 0.5));
+
+          vColor = mix(aColor, vec3(1.0, 0.65, 0.45), uHeat * 0.35);
+          vAlpha = sin(cycle * 3.14159) * 0.34;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision mediump float;
+        varying vec3 vColor;
+        varying float vAlpha;
+        void main() {
+          vec2 c = gl_PointCoord * 2.0 - 1.0;
+          float r2 = dot(c, c);
+          if (r2 > 1.0) discard;
+          float g = exp(-3.0 * r2);
+          gl_FragColor = vec4(vColor, g * vAlpha);
+        }
+      `,
+    });
+
+    dioramaGroup.add(new THREE.Points(sGeo, sMat));
+  }
 
   buildParticles();
   resize();
   loaderEl.classList.add('hidden');
 }
 
-// --- Atmospheric 3D Particles (Tokens & GPU Embers) ---
+// --- Atmospheric 3D Particles (Cyan Tokens & GPU Embers) ---
 function buildParticles() {
-  const count = isMobile ? 220 : 320;
+  const count = isMobile ? 200 : 280;
   const pos = new Float32Array(count * 3);
-  const seeds = new Float32Array(count * 3); // x: phase, y: speed, z: type (0=ember, 1=token)
+  const seeds = new Float32Array(count * 3);
 
   for (let i = 0; i < count; i++) {
     const isToken = i % 2 === 0 ? 1.0 : 0.0;
     if (isToken > 0.5) {
-      // Around the cyan waterfall & pool
-      pos[i * 3] = (Math.random() - 0.5) * 0.65 - 0.04;
-      pos[i * 3 + 1] = -0.55 + Math.random() * 0.72;
-      pos[i * 3 + 2] = 0.05 + Math.random() * 0.28;
+      pos[i * 3] = (Math.random() - 0.5) * 0.58 - 0.04;
+      pos[i * 3 + 1] = -0.52 + Math.random() * 0.68;
+      pos[i * 3 + 2] = 0.06 + Math.random() * 0.24;
     } else {
-      // Rising from the cracked GPU head & cooling towers
-      pos[i * 3] = (Math.random() - 0.5) * 0.95 + 0.05;
-      pos[i * 3 + 1] = 0.05 + Math.random() * 0.85;
-      pos[i * 3 + 2] = -0.15 + Math.random() * 0.35;
+      pos[i * 3] = (Math.random() - 0.5) * 0.85 + 0.06;
+      pos[i * 3 + 1] = 0.05 + Math.random() * 0.8;
+      pos[i * 3 + 2] = -0.1 + Math.random() * 0.28;
     }
     seeds[i * 3] = Math.random();
     seeds[i * 3 + 1] = 0.5 + Math.random() * 1.1;
@@ -529,7 +605,7 @@ function buildParticles() {
   particleUniforms = {
     uTime: { value: 0 },
     uHeat: { value: 0 },
-    uSize: { value: 3.5 },
+    uSize: { value: 4.0 },
   };
 
   const pMat = new THREE.ShaderMaterial({
@@ -554,20 +630,18 @@ function buildParticles() {
 
         float cycle = fract(phase + uTime * speed * (0.14 + uHeat * 0.28));
         if (isToken > 0.5) {
-          // Mist / token sparks rising gently from the pool
-          p.y += cycle * 0.45;
-          p.x += sin(uTime * 2.0 + phase * 25.0) * 0.04;
+          p.y += cycle * 0.42;
+          p.x += sin(uTime * 2.0 + phase * 25.0) * 0.035;
           vAlpha = sin(cycle * 3.14159) * (0.55 + uHeat * 0.35);
         } else {
-          // GPU embers rising faster with heat
-          p.y += cycle * (0.55 + uHeat * 0.45);
-          p.x += cos(uTime * 2.6 + phase * 31.0) * 0.07;
+          p.y += cycle * (0.52 + uHeat * 0.45);
+          p.x += cos(uTime * 2.6 + phase * 31.0) * 0.06;
           vAlpha = sin(cycle * 3.14159) * (0.28 + uHeat * 0.72);
         }
 
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mv;
-        gl_PointSize = uSize * (isToken > 0.5 ? 0.9 : 1.15) * (3.0 / max(-mv.z, 0.5));
+        gl_PointSize = uSize * (isToken > 0.5 ? 0.9 : 1.15) * (3.2 / max(-mv.z, 0.5));
       }
     `,
     fragmentShader: /* glsl */ `
@@ -597,7 +671,6 @@ function initAudio() {
   const AC = window.AudioContext || window.webkitAudioContext;
   audioCtx = new AC();
 
-  // Filtered noise for GPU cooling fans + waterfall mist
   const bufSize = audioCtx.sampleRate * 2;
   const buffer = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
   const data = buffer.getChannelData(0);
@@ -620,7 +693,6 @@ function initAudio() {
   fanGain.connect(audioCtx.destination);
   noise.start();
 
-  // Low electrical transformer hum
   humOsc = audioCtx.createOscillator();
   humOsc.type = 'sawtooth';
   humOsc.frequency.value = 58;
@@ -638,11 +710,26 @@ function initAudio() {
 function updateAudio() {
   if (!audioCtx || !fanGain) return;
   const now = audioCtx.currentTime;
-  const targetVol = state.audioEnabled ? 0.08 + state.heat * 0.22 : 0.0;
+  const active = state.audioEnabled && !document.hidden;
+  const targetVol = active ? 0.08 + state.heat * 0.22 : 0.0;
   fanGain.gain.setTargetAtTime(targetVol, now, 0.12);
   fanFilter.frequency.setTargetAtTime(280 + state.heat * 950, now, 0.15);
   humOsc.frequency.setTargetAtTime(55 + state.heat * 42, now, 0.15);
 }
+
+function handleVisibilityChange() {
+  if (!audioCtx) return;
+  if (document.hidden) {
+    audioCtx.suspend();
+  } else if (state.audioEnabled) {
+    audioCtx.resume();
+  }
+}
+
+document.addEventListener('visibilitychange', handleVisibilityChange);
+window.addEventListener('pagehide', () => {
+  if (audioCtx) audioCtx.suspend();
+});
 
 // --- Resize ---
 function resize() {
@@ -652,48 +739,50 @@ function resize() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 
-  // Adjust camera distance so the 1:1 diorama fits nicely on both portrait mobile & landscape desktop
   const fitAspect = Math.min(camera.aspect, 1.0);
-  camera.position.z = 3.25 / Math.max(fitAspect, 0.56);
+  camera.position.z = 3.45 / Math.max(fitAspect, 0.56);
 
-  // Offscreen target resolution: crisp pixel grid in Pixel mode, full res otherwise
-  const pixelShortSide = isMobile ? 230 : 280;
-  let rtW, rtH;
+  // 2x supersampled offscreen target in Pixel mode for ultra-clean art pixels
+  const artShort = isMobile ? 270 : 340;
+  let artW, artH, rtW, rtH;
   if (state.pixelMode) {
     if (w < h) {
-      rtW = pixelShortSide;
-      rtH = Math.round((pixelShortSide * h) / w);
+      artW = artShort;
+      artH = Math.round((artShort * h) / w);
     } else {
-      rtH = pixelShortSide;
-      rtW = Math.round((pixelShortSide * w) / h);
+      artH = artShort;
+      artW = Math.round((artShort * w) / h);
     }
+    rtW = artW * 2;
+    rtH = artH * 2;
   } else {
     const dpr = Math.min(window.devicePixelRatio, 2);
-    rtW = Math.round(w * dpr);
-    rtH = Math.round(h * dpr);
+    artW = Math.round(w * dpr);
+    artH = Math.round(h * dpr);
+    rtW = artW;
+    rtH = artH;
   }
 
   renderTarget.setSize(rtW, rtH);
-  postUniforms.uResolution.value.set(rtW, rtH);
+  postUniforms.uArtRes.value.set(artW, artH);
+  postUniforms.uTexel.value.set(1 / rtW, 1 / rtH);
 
-  // Scale splat size proportionally to render target size so surfaces stay seamless
-  if (splatUniforms) {
-    const minDim = Math.min(rtW, rtH);
-    splatUniforms.uBaseSize.value = (minDim / GRID_SIZE) * (state.pixelMode ? 2.55 : 2.15);
+  if (steamUniforms) {
+    steamUniforms.uSize.value = state.pixelMode ? 16.0 : 26.0;
   }
   if (particleUniforms) {
-    particleUniforms.uSize.value = state.pixelMode ? 2.4 : 4.2;
+    particleUniforms.uSize.value = state.pixelMode ? 4.2 : 5.0;
   }
 }
 
 window.addEventListener('resize', resize);
 
-// --- Touch & Mouse Parallax Controls (±15° sweet spot) ---
+// --- Touch & Mouse Parallax Controls (±12° sweet spot) ---
 let dragging = false;
 let lastX = 0;
 let lastY = 0;
-const MAX_YAW = THREE.MathUtils.degToRad(15);
-const MAX_PITCH = THREE.MathUtils.degToRad(11);
+const MAX_YAW = THREE.MathUtils.degToRad(12);
+const MAX_PITCH = THREE.MathUtils.degToRad(8.5);
 
 function setPointer(clientX, clientY) {
   state.pointerX = clientX / window.innerWidth;
@@ -717,8 +806,8 @@ canvas.addEventListener('pointermove', (e) => {
   lastX = e.clientX;
   lastY = e.clientY;
 
-  state.targetYaw = THREE.MathUtils.clamp(state.targetYaw + dx * 1.15, -MAX_YAW, MAX_YAW);
-  state.targetPitch = THREE.MathUtils.clamp(state.targetPitch + dy * 0.95, -MAX_PITCH, MAX_PITCH);
+  state.targetYaw = THREE.MathUtils.clamp(state.targetYaw + dx * 0.95, -MAX_YAW, MAX_YAW);
+  state.targetPitch = THREE.MathUtils.clamp(state.targetPitch + dy * 0.75, -MAX_PITCH, MAX_PITCH);
 });
 
 const endDrag = () => {
@@ -728,20 +817,17 @@ const endDrag = () => {
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
 
-// Subtle mobile gyroscope parallax
 window.addEventListener('deviceorientation', (e) => {
   if (e.gamma == null || e.beta == null) return;
-  state.gyroYaw = THREE.MathUtils.clamp(THREE.MathUtils.degToRad(e.gamma * 0.25), -0.14, 0.14);
-  state.gyroPitch = THREE.MathUtils.clamp(THREE.MathUtils.degToRad((e.beta - 45) * 0.2), -0.1, 0.1);
+  state.gyroYaw = THREE.MathUtils.clamp(THREE.MathUtils.degToRad(e.gamma * 0.2), -0.11, 0.11);
+  state.gyroPitch = THREE.MathUtils.clamp(THREE.MathUtils.degToRad((e.beta - 45) * 0.16), -0.08, 0.08);
 });
 
 // --- UI Actions ---
 function boostCompute(amount = 0.22) {
   state.targetHeat = Math.min(1.08, state.targetHeat + amount);
   state.kwh += 14.5 + Math.random() * 19.0;
-  if (state.targetHeat >= 0.98) {
-    state.glitch = 1.0;
-  }
+  if (state.targetHeat >= 0.98) state.glitch = 1.0;
 }
 
 btnCompute.addEventListener('pointerdown', (e) => {
@@ -760,7 +846,6 @@ btnPixel.addEventListener('click', () => {
   state.pixelMode = !state.pixelMode;
   btnPixel.classList.toggle('active', state.pixelMode);
   postUniforms.uPixelMode.value = state.pixelMode ? 1.0 : 0.0;
-  if (splatUniforms) splatUniforms.uPixelMode.value = state.pixelMode ? 1.0 : 0.0;
   resize();
 });
 
@@ -786,7 +871,6 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
 
-  // Heat dynamics
   if (state.holdingCompute) {
     state.targetHeat = Math.min(1.08, state.targetHeat + dt * 0.55);
     state.kwh += dt * 115.0;
@@ -797,13 +881,10 @@ function animate() {
 
   state.heat += (Math.min(state.targetHeat, 1.0) - state.heat) * Math.min(1.0, dt * 5.0);
   state.glitch = Math.max(0.0, state.glitch - dt * 1.4);
-
-  // Passive free-tier energy drip
   state.kwh += dt * (0.8 + state.heat * 42.0);
 
-  // Subtle idle breathing orbit blended with touch & gyro
-  const idleYaw = Math.sin(t * 0.42) * 0.065;
-  const idlePitch = Math.cos(t * 0.31) * 0.032;
+  const idleYaw = Math.sin(t * 0.42) * 0.055;
+  const idlePitch = Math.cos(t * 0.31) * 0.025;
 
   if (!dragging) {
     state.targetYaw *= Math.pow(0.96, dt * 60);
@@ -818,15 +899,16 @@ function animate() {
 
   dioramaGroup.rotation.y = state.yaw;
   dioramaGroup.rotation.x = state.pitch;
-  dioramaGroup.position.y = Math.sin(t * 0.9) * 0.015;
+  dioramaGroup.position.y = Math.sin(t * 0.9) * 0.012;
 
-  // Update shaders
-  if (splatUniforms) {
-    splatUniforms.uTime.value = t;
-    splatUniforms.uHeat.value = state.heat;
-    const lx = (state.pointerX - 0.5) * 2.4;
-    const ly = (state.pointerY - 0.5) * 2.4;
-    splatUniforms.uLightPos.value.set(lx, ly, 1.35);
+  if (meshUniforms) {
+    meshUniforms.uTime.value = t;
+    meshUniforms.uHeat.value = state.heat;
+    meshUniforms.uLightPos.value.set((state.pointerX - 0.5) * 2.4, (state.pointerY - 0.5) * 2.4, 1.45);
+  }
+  if (steamUniforms) {
+    steamUniforms.uTime.value = t;
+    steamUniforms.uHeat.value = state.heat;
   }
   if (particleUniforms) {
     particleUniforms.uTime.value = t;
@@ -839,7 +921,6 @@ function animate() {
   postUniforms.uPointer.value.set(state.pointerX, state.pointerY);
   postUniforms.uPointerActive.value = state.pointerActive ? 1.0 : 0.0;
 
-  // Update minimal HUD
   burnReadout.textContent = `${state.kwh.toFixed(1)} kWh`;
   const isHot = state.heat > 0.55;
   heatDot.classList.toggle('hot', isHot);
@@ -854,11 +935,9 @@ function animate() {
 
   updateAudio();
 
-  // Pass 1: Render 3D splat diorama to offscreen target
   renderer.setRenderTarget(renderTarget);
   renderer.render(scene, camera);
 
-  // Pass 2: Pixel-art / thermal / glitch post-process to screen
   renderer.setRenderTarget(null);
   renderer.render(postScene, postCamera);
 }
