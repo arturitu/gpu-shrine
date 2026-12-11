@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '16';
+const VERSION = '17';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -18,11 +18,10 @@ const IDLE_AUTO_DELAY = 3.5;
 
 // --- State ---
 const state = {
-  pixelMode: true, // Provisional exaggerated pixel-art test
   load: 0.0,
   targetLoad: 0.0,
   flowTime: 0.0,   // Monotonic integrated time for water (NEVER reverses direction!)
-  smokeTime: 0.0,  // Monotonic integrated time for smoke & embers (NEVER reverses!)
+  smokeTime: 0.0,  // Monotonic integrated time for smoke & rain (NEVER reverses!)
   kwh: 0.0,
   glitch: 0.0,
   holdingCompute: false,
@@ -32,7 +31,7 @@ const state = {
   pitch: 0,
   zoom: 1.0,
   targetZoom: 1.0,
-  baseCamZ: 2.78,
+  baseCamZ: 2.94,
   gyroYaw: 0,
   gyroPitch: 0,
   lastInteraction: -10,
@@ -60,7 +59,6 @@ const hudFrame = document.getElementById('hud-frame');
 const hudTop = document.getElementById('hud-top');
 const hudBottom = document.getElementById('hud-bottom');
 const btnCompute = document.getElementById('btn-compute');
-const btnPixel = document.getElementById('btn-pixel');
 const tierLabel = document.getElementById('tier-label');
 const burnReadout = document.getElementById('burn-readout');
 const heatDot = document.getElementById('heat-dot');
@@ -90,9 +88,6 @@ const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
 const postUniforms = {
   tDiffuse: { value: renderTarget.texture },
-  uArtRes: { value: new THREE.Vector2(150, 150) },
-  uTexel: { value: new THREE.Vector2(1 / 300, 1 / 300) },
-  uPixelMode: { value: 1.0 },
   uTime: { value: 0 },
   uGlitch: { value: 0.0 },
 };
@@ -109,44 +104,12 @@ const postMaterial = new THREE.ShaderMaterial({
   fragmentShader: /* glsl */ `
     precision highp float;
     uniform sampler2D tDiffuse;
-    uniform vec2 uArtRes;
-    uniform vec2 uTexel;
-    uniform float uPixelMode;
     uniform float uTime;
     uniform float uGlitch;
     varying vec2 vUv;
 
     float hash11(float p) {
       return fract(sin(p * 127.1) * 43758.5453123);
-    }
-
-    float bayer4(vec2 p) {
-      vec2 f = mod(floor(p), 4.0);
-      int idx = int(f.x) + int(f.y) * 4;
-      if (idx == 0) return 0.0 / 16.0;
-      if (idx == 1) return 8.0 / 16.0;
-      if (idx == 2) return 2.0 / 16.0;
-      if (idx == 3) return 10.0 / 16.0;
-      if (idx == 4) return 12.0 / 16.0;
-      if (idx == 5) return 4.0 / 16.0;
-      if (idx == 6) return 14.0 / 16.0;
-      if (idx == 7) return 6.0 / 16.0;
-      if (idx == 8) return 3.0 / 16.0;
-      if (idx == 9) return 11.0 / 16.0;
-      if (idx == 10) return 1.0 / 16.0;
-      if (idx == 11) return 9.0 / 16.0;
-      if (idx == 12) return 15.0 / 16.0;
-      if (idx == 13) return 7.0 / 16.0;
-      if (idx == 14) return 13.0 / 16.0;
-      return 5.0 / 16.0;
-    }
-
-    vec3 sampleCell(vec2 uv) {
-      if (uPixelMode > 0.5) {
-        vec2 cell = (floor(uv * uArtRes) + 0.5) / uArtRes;
-        return texture2D(tDiffuse, cell).rgb;
-      }
-      return texture2D(tDiffuse, uv).rgb;
     }
 
     void main() {
@@ -160,35 +123,12 @@ const postMaterial = new THREE.ShaderMaterial({
         }
       }
 
-      vec3 col = sampleCell(uv);
+      vec3 col = texture2D(tDiffuse, uv).rgb;
 
       if (uGlitch > 0.02) {
         float ca = 0.0035 * uGlitch;
-        col.r = sampleCell(uv + vec2(ca, 0.0)).r;
-        col.b = sampleCell(uv - vec2(ca, 0.0)).b;
-      }
-
-      // Exaggerated chunky 16-bit pixel-art treatment (vibrant palette + crisp Bayer 4x4 dithering + subtle silhouette)
-      if (uPixelMode > 0.5) {
-        vec2 px = 1.0 / uArtRes;
-        float cL = dot(col, vec3(0.299, 0.587, 0.114));
-        float nL = dot(sampleCell(uv + vec2(0.0, px.y)), vec3(0.299, 0.587, 0.114));
-        float sL = dot(sampleCell(uv - vec2(0.0, px.y)), vec3(0.299, 0.587, 0.114));
-        float eL = dot(sampleCell(uv + vec2(px.x, 0.0)), vec3(0.299, 0.587, 0.114));
-        float wL = dot(sampleCell(uv - vec2(px.x, 0.0)), vec3(0.299, 0.587, 0.114));
-        float edge = abs(cL - nL) + abs(cL - sL) + abs(cL - eL) + abs(cL - wL);
-
-        // Crisp dark outline on strong silhouettes
-        col *= 1.0 - smoothstep(0.32, 0.75, edge) * 0.38;
-
-        // Boost saturation slightly so cyan, fiery orange, and pink pop in limited palette
-        float gray = dot(col, vec3(0.299, 0.587, 0.114));
-        col = mix(vec3(gray), col, 1.18);
-
-        // Strong 10-level retro palette quantization with crisp 4x4 Bayer dithering
-        float dither = (bayer4(uv * uArtRes) - 0.5) * 0.095;
-        float levels = 10.0;
-        col = floor(clamp(col + dither, 0.0, 1.0) * levels + 0.5) / levels;
+        col.r = texture2D(tDiffuse, uv + vec2(ca, 0.0)).r;
+        col.b = texture2D(tDiffuse, uv - vec2(ca, 0.0)).b;
       }
 
       vec2 vig = uv - 0.5;
@@ -663,7 +603,7 @@ async function buildDiorama() {
   buildWaterSplashes();
   buildWaterMist();
   buildEmbers();
-  buildRain();
+  buildRain(depth, visible, MESH_RES);
   resize();
   loaderEl.classList.add('hidden');
 }
@@ -1175,15 +1115,42 @@ function buildEmbers() {
   dioramaGroup.add(new THREE.Points(geo, mat));
 }
 
-// --- Atmospheric 3D Rain Streaks (Plain Quad Batch, highp precision, strictly monotonic!) ---
-function buildRain() {
-  const count = isMobile ? 190 : 260;
+// --- Surface-Aware 3D Rain + Synchronized Impact Splashes (Lands ONLY on the Diorama!) ---
+function buildRain(depth, visible, gridSize) {
+  // Collect valid top/front diorama surface hit points (skip black void & underside hanging roots)
+  const validIndices = [];
+  for (let y = 0; y < Math.floor(gridSize * 0.80); y++) {
+    for (let x = 0; x < gridSize; x++) {
+      const idx = y * gridSize + x;
+      if (visible[idx] && depth[idx] > 0.06) {
+        validIndices.push(idx);
+      }
+    }
+  }
+  if (validIndices.length === 0) return;
 
-  const positions = new Float32Array(count * 4 * 3);
-  const corners = new Float32Array(count * 4 * 2);
-  const uvs = new Float32Array(count * 4 * 2);
-  const meta = new Float32Array(count * 4 * 4); // x: phase, y: speed, z: length, w: alphaSeed
-  const indices = new Uint16Array(count * 6);
+  const count = isMobile ? 160 : 220;
+
+  // Pick one real 3D impact point on the diorama per raindrop
+  const hits = [];
+  for (let i = 0; i < count; i++) {
+    const idx = validIndices[Math.floor(Math.random() * validIndices.length)];
+    const gx = idx % gridSize;
+    const gy = Math.floor(idx / gridSize);
+    const u = gx / (gridSize - 1);
+    const v = 1.0 - gy / (gridSize - 1);
+    const d = depth[idx];
+
+    hits.push({
+      x: (u - 0.5) * 1.94,
+      y: (v - 0.5) * 1.94,
+      z: (d - 0.45) * DEPTH_SCALE + 0.018,
+      phase: Math.random(),
+      speed: 0.78 + Math.random() * 0.55,
+      fallH: 0.48 + Math.random() * 0.42, // Drop spawns right above the target surface & stops on hit!
+      alphaSeed: 0.50 + Math.random() * 0.50,
+    });
+  }
 
   const quadCorners = [
     [-0.5, -0.5],
@@ -1198,126 +1165,209 @@ function buildRain() {
     [1, 1],
   ];
 
-  for (let i = 0; i < count; i++) {
-    const ox = (Math.random() - 0.5) * 2.35;
-    const oy = 1.15;
-    const oz = -0.35 + Math.random() * 0.90; // Depth-layered rain in front of & behind the shrine
-
-    const phase = Math.random();
-    const speed = 0.85 + Math.random() * 0.65;
-    const len = 0.12 + Math.random() * 0.12;
-    const alphaSeed = 0.50 + Math.random() * 0.50;
-
-    const vBase = i * 4;
-    for (let c = 0; c < 4; c++) {
-      const vi = vBase + c;
-      positions[vi * 3] = ox;
-      positions[vi * 3 + 1] = oy;
-      positions[vi * 3 + 2] = oz;
-
-      corners[vi * 2] = quadCorners[c][0];
-      corners[vi * 2 + 1] = quadCorners[c][1];
-
-      uvs[vi * 2] = quadUvs[c][0];
-      uvs[vi * 2 + 1] = quadUvs[c][1];
-
-      meta[vi * 4] = phase;
-      meta[vi * 4 + 1] = speed;
-      meta[vi * 4 + 2] = len;
-      meta[vi * 4 + 3] = alphaSeed;
-    }
-
-    const iBase = i * 6;
-    indices[iBase] = vBase;
-    indices[iBase + 1] = vBase + 1;
-    indices[iBase + 2] = vBase + 2;
-    indices[iBase + 3] = vBase + 1;
-    indices[iBase + 4] = vBase + 3;
-    indices[iBase + 5] = vBase + 2;
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('aCorner', new THREE.BufferAttribute(corners, 2));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
-  geo.setIndex(new THREE.BufferAttribute(indices, 1));
-
   rainUniforms = {
     uRainTime: { value: 0 },
     uLoad: { value: 0 },
   };
 
-  const mat = new THREE.ShaderMaterial({
-    uniforms: rainUniforms,
-    transparent: true,
-    depthTest: true,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-    blending: THREE.AdditiveBlending,
-    vertexShader: /* glsl */ `
-      attribute vec2 aCorner;
-      attribute vec4 aMeta;
-      uniform float uRainTime;
-      uniform float uLoad;
+  // 1) Falling raindrop streaks terminating cleanly on each surface impact point
+  {
+    const positions = new Float32Array(count * 4 * 3);
+    const corners = new Float32Array(count * 4 * 2);
+    const uvs = new Float32Array(count * 4 * 2);
+    const meta = new Float32Array(count * 4 * 4); // x: phase, y: speed, z: fallH, w: alphaSeed
+    const indices = new Uint16Array(count * 6);
 
-      varying vec2 vUv;
-      varying float vAlpha;
+    for (let i = 0; i < count; i++) {
+      const h = hits[i];
+      const vBase = i * 4;
+      for (let c = 0; c < 4; c++) {
+        const vi = vBase + c;
+        positions[vi * 3] = h.x;
+        positions[vi * 3 + 1] = h.y;
+        positions[vi * 3 + 2] = h.z;
 
-      void main() {
-        float phase = aMeta.x;
-        float speed = aMeta.y;
-        float streakLen = aMeta.z * (1.0 + uLoad * 0.25);
-        float alphaSeed = aMeta.w;
+        corners[vi * 2] = quadCorners[c][0];
+        corners[vi * 2 + 1] = quadCorners[c][1];
+        uvs[vi * 2] = quadUvs[c][0];
+        uvs[vi * 2 + 1] = quadUvs[c][1];
 
-        // Monotonic downward fall with slight wind slant matching the smoke drift
-        float life = fract(phase + uRainTime * 0.72 * speed);
-
-        vec3 center = position;
-        center.y -= life * 2.25;
-        center.x += life * 0.16;
-
-        // Clearly visible thin slanted raindrop streak in view space (avoids sub-pixel drop on mobile)
-        float width = 0.015;
-        vec2 local = vec2(aCorner.x * width, aCorner.y * streakLen);
-        float slant = -0.07;
-        local.x += local.y * slant;
-
-        vec4 mvCenter = modelViewMatrix * vec4(center, 1.0);
-        mvCenter.xy += local;
-        gl_Position = projectionMatrix * mvCenter;
-
-        vUv = uv;
-        float edgeFade = smoothstep(0.0, 0.10, life) * (1.0 - smoothstep(0.85, 1.0, life));
-        vAlpha = edgeFade * alphaSeed * (0.48 + uLoad * 0.28);
+        meta[vi * 4] = h.phase;
+        meta[vi * 4 + 1] = h.speed;
+        meta[vi * 4 + 2] = h.fallH;
+        meta[vi * 4 + 3] = h.alphaSeed;
       }
-    `,
-    fragmentShader: /* glsl */ `
-      precision highp float;
-      varying vec2 vUv;
-      varying float vAlpha;
 
-      void main() {
-        // Sharp thin horizontal profile & tapered vertical raindrop tail (brighter at bottom tip)
-        float horiz = 1.0 - abs(vUv.x * 2.0 - 1.0);
-        horiz = pow(max(horiz, 0.0), 1.8);
-        float vert = smoothstep(1.0, 0.15, vUv.y) * smoothstep(0.0, 0.18, vUv.y);
-        float a = horiz * vert * vAlpha;
-        if (a < 0.005) discard;
+      const iBase = i * 6;
+      indices[iBase] = vBase;
+      indices[iBase + 1] = vBase + 1;
+      indices[iBase + 2] = vBase + 2;
+      indices[iBase + 3] = vBase + 1;
+      indices[iBase + 4] = vBase + 3;
+      indices[iBase + 5] = vBase + 2;
+    }
 
-        vec3 col = mix(vec3(0.58, 0.78, 0.90), vec3(0.86, 0.96, 1.0), 1.0 - vUv.y);
-        gl_FragColor = vec4(col, a);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('aCorner', new THREE.BufferAttribute(corners, 2));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: rainUniforms,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */ `
+        attribute vec2 aCorner;
+        attribute vec4 aMeta;
+        uniform float uRainTime;
+        uniform float uLoad;
+
+        varying vec2 vUv;
+        varying float vAlpha;
+
+        void main() {
+          float phase = aMeta.x;
+          float speed = aMeta.y;
+          float fallH = aMeta.z;
+          float alphaSeed = aMeta.w;
+
+          // 0.0 -> 0.74: falling down to exact impact point; 0.74 -> 1.0: splash phase (drop hidden)
+          float cycle = fract(phase + uRainTime * 0.92 * speed);
+          float fallT = clamp(cycle / 0.74, 0.0, 1.0);
+          float inFall = step(cycle, 0.74);
+
+          float remain = 1.0 - fallT;
+          vec3 center = position;
+          center.y += remain * fallH;
+          center.x -= remain * fallH * 0.075; // Subtle wind slant matching smoke
+
+          float streakLen = (0.09 + 0.04 * alphaSeed) * (1.0 + uLoad * 0.2);
+          float width = 0.011;
+          vec2 local = vec2(aCorner.x * width, aCorner.y * streakLen);
+          local.x += local.y * -0.075;
+
+          vec4 mvCenter = modelViewMatrix * vec4(center, 1.0);
+          mvCenter.xy += local;
+          gl_Position = projectionMatrix * mvCenter;
+
+          vUv = uv;
+          float fade = smoothstep(0.0, 0.22, fallT) * (1.0 - smoothstep(0.88, 1.0, fallT));
+          vAlpha = inFall * fade * alphaSeed * (0.42 + uLoad * 0.24);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        varying vec2 vUv;
+        varying float vAlpha;
+
+        void main() {
+          if (vAlpha < 0.005) discard;
+          float horiz = 1.0 - abs(vUv.x * 2.0 - 1.0);
+          horiz = pow(max(horiz, 0.0), 1.8);
+          float vert = smoothstep(1.0, 0.15, vUv.y) * smoothstep(0.0, 0.18, vUv.y);
+          float a = horiz * vert * vAlpha;
+          if (a < 0.005) discard;
+
+          vec3 col = mix(vec3(0.62, 0.82, 0.94), vec3(0.90, 0.98, 1.0), 1.0 - vUv.y);
+          gl_FragColor = vec4(col, a);
+        }
+      `,
+    });
+
+    const rainMesh = new THREE.Mesh(geo, mat);
+    rainMesh.frustumCulled = false;
+    rainMesh.renderOrder = 12;
+    dioramaGroup.add(rainMesh);
+  }
+
+  // 2) Synchronized surface impact splashes popping right where each drop hits the diorama!
+  {
+    const dropsPerHit = 3;
+    const splashCount = count * dropsPerHit;
+    const pos = new Float32Array(splashCount * 3);
+    const vel = new Float32Array(splashCount * 3);
+    const meta = new Float32Array(splashCount * 3); // x: phase, y: speed, z: alphaSeed
+
+    for (let i = 0; i < count; i++) {
+      const h = hits[i];
+      for (let k = 0; k < dropsPerHit; k++) {
+        const si = i * dropsPerHit + k;
+        pos[si * 3] = h.x;
+        pos[si * 3 + 1] = h.y;
+        pos[si * 3 + 2] = h.z;
+
+        const angle = (k / dropsPerHit) * Math.PI * 2 + Math.random() * 1.4;
+        const spread = 0.018 + Math.random() * 0.022;
+        vel[si * 3] = Math.cos(angle) * spread;
+        vel[si * 3 + 1] = 0.026 + Math.random() * 0.026;
+        vel[si * 3 + 2] = Math.sin(angle) * spread * 0.5;
+
+        meta[si * 3] = h.phase;
+        meta[si * 3 + 1] = h.speed;
+        meta[si * 3 + 2] = h.alphaSeed;
       }
-    `,
-  });
+    }
 
-  const rainMesh = new THREE.Mesh(geo, mat);
-  rainMesh.frustumCulled = false;
-  rainMesh.renderOrder = 12;
-  dioramaGroup.add(rainMesh);
+    const sGeo = new THREE.BufferGeometry();
+    sGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    sGeo.setAttribute('aVel', new THREE.BufferAttribute(vel, 3));
+    sGeo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 3));
+
+    const sMat = new THREE.ShaderMaterial({
+      uniforms: rainUniforms,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexShader: /* glsl */ `
+        attribute vec3 aVel;
+        attribute vec3 aMeta;
+        uniform float uRainTime;
+        uniform float uLoad;
+        varying float vAlpha;
+
+        void main() {
+          float cycle = fract(aMeta.x + uRainTime * 0.92 * aMeta.y);
+          float inSplash = step(0.74, cycle);
+          float st = clamp((cycle - 0.74) / 0.26, 0.0, 1.0);
+
+          vec3 p = position;
+          p.x += aVel.x * st;
+          p.y += aVel.y * st - 0.048 * st * st;
+          p.z += aVel.z * st;
+
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          gl_Position = projectionMatrix * mv;
+          gl_PointSize = (3.4 + uLoad * 1.2) * (1.0 - st * 0.45) * (3.2 / max(-mv.z, 0.5));
+          vAlpha = inSplash * sin(st * 3.14159) * aMeta.z * (0.65 + uLoad * 0.25);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        varying float vAlpha;
+        void main() {
+          if (vAlpha < 0.01) discard;
+          vec2 c = gl_PointCoord * 2.0 - 1.0;
+          float r2 = dot(c, c);
+          if (r2 > 1.0) discard;
+          gl_FragColor = vec4(0.84, 0.96, 1.0, exp(-2.5 * r2) * vAlpha);
+        }
+      `,
+    });
+
+    const splashPoints = new THREE.Points(sGeo, sMat);
+    splashPoints.frustumCulled = false;
+    splashPoints.renderOrder = 12;
+    dioramaGroup.add(splashPoints);
+  }
 }
 
-// --- Resize ---
+// --- Resize (Pure Native HD) ---
 function resize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
@@ -1331,33 +1381,7 @@ function resize() {
   // Tight 1:1 framing: full island fits edge-to-edge with minimal margin on left & right sides
   state.baseCamZ = 2.94 / Math.max(fitAspect, 0.45);
 
-  if (state.pixelMode) {
-    // Razor-sharp 1:1 NearestFilter pixel grid (no blurring average!)
-    const artShort = isMobile ? 200 : 250;
-    let artW, artH;
-    if (w < h) {
-      artW = artShort;
-      artH = Math.round((artShort * h) / w);
-    } else {
-      artH = artShort;
-      artW = Math.round((artShort * w) / h);
-    }
-    renderTarget.texture.minFilter = THREE.NearestFilter;
-    renderTarget.texture.magFilter = THREE.NearestFilter;
-    renderTarget.texture.needsUpdate = true;
-    renderTarget.setSize(artW, artH);
-    postUniforms.uArtRes.value.set(artW, artH);
-    postUniforms.uTexel.value.set(1 / artW, 1 / artH);
-  } else {
-    const rtW = Math.round(w * dpr);
-    const rtH = Math.round(h * dpr);
-    renderTarget.texture.minFilter = THREE.LinearFilter;
-    renderTarget.texture.magFilter = THREE.LinearFilter;
-    renderTarget.texture.needsUpdate = true;
-    renderTarget.setSize(rtW, rtH);
-    postUniforms.uArtRes.value.set(rtW, rtH);
-    postUniforms.uTexel.value.set(1 / rtW, 1 / rtH);
-  }
+  renderTarget.setSize(Math.round(w * dpr), Math.round(h * dpr));
 }
 
 window.addEventListener('resize', resize);
@@ -1474,15 +1498,6 @@ window.addEventListener('pointerup', () => {
 });
 window.addEventListener('pointercancel', () => {
   state.holdingCompute = false;
-});
-
-btnPixel.addEventListener('click', () => {
-  markInteraction(clock.elapsedTime);
-  state.pixelMode = !state.pixelMode;
-  btnPixel.classList.toggle('active', state.pixelMode);
-  btnPixel.textContent = state.pixelMode ? 'PIXEL : ON' : 'PIXEL : OFF';
-  postUniforms.uPixelMode.value = state.pixelMode ? 1.0 : 0.0;
-  resize();
 });
 
 // --- Zero-Fade Snappy Facial Expression Controller ---
