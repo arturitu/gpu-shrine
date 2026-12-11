@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '13';
+const VERSION = '14';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -240,6 +240,7 @@ let dropUniforms = null;
 let splashUniforms = null;
 let mistUniforms = null;
 let emberUniforms = null;
+let rainUniforms = null;
 const dioramaGroup = new THREE.Group();
 scene.add(dioramaGroup);
 
@@ -370,14 +371,14 @@ async function buildDiorama() {
           float anchor = smoothstep(0.34, 0.43, uv.y) * (1.0 - smoothstep(0.56, 0.66, uv.y));
           float wf = isWaterfall * isLiquid;
 
-          // Tumbling forward 3D water swells rolling downward
+          // Tumbling forward 3D water swells rolling downward (subtle, halved amplitude)
           float swell = sin(uv.y * 32.0 + uFlowTime * 4.8 + uv.x * 16.0);
           float ripple = cos(uv.y * 62.0 + uFlowTime * 7.5 - uv.x * 24.0);
-          pos.z += (swell * (0.014 + uLoad * 0.012) + ripple * 0.005) * wf * (0.35 + 0.65 * anchor);
+          pos.z += (swell * (0.007 + uLoad * 0.006) + ripple * 0.0025) * wf * (0.35 + 0.65 * anchor);
 
-          // Organic lateral swaying / curtain undulation of the falling water sheet
-          float sway = sin(uv.y * 24.0 + uFlowTime * 3.8) * (0.011 + uLoad * 0.009)
-                     + cos(uv.y * 44.0 + uFlowTime * 6.0 + uv.x * 12.0) * 0.004;
+          // Organic lateral swaying / curtain undulation (halved amplitude)
+          float sway = sin(uv.y * 24.0 + uFlowTime * 3.8) * (0.0055 + uLoad * 0.0045)
+                     + cos(uv.y * 44.0 + uFlowTime * 6.0 + uv.x * 12.0) * 0.002;
           pos.x += sway * wf * anchor;
 
           // Pool surface waves
@@ -601,6 +602,7 @@ async function buildDiorama() {
   buildWaterSplashes();
   buildWaterMist();
   buildEmbers();
+  buildRain();
   resize();
   loaderEl.classList.add('hidden');
 }
@@ -1112,6 +1114,149 @@ function buildEmbers() {
   dioramaGroup.add(new THREE.Points(geo, mat));
 }
 
+// --- Atmospheric 3D Rain Streaks (Plain Quad Batch, highp precision, strictly monotonic!) ---
+function buildRain() {
+  const count = isMobile ? 190 : 260;
+
+  const positions = new Float32Array(count * 4 * 3);
+  const corners = new Float32Array(count * 4 * 2);
+  const uvs = new Float32Array(count * 4 * 2);
+  const meta = new Float32Array(count * 4 * 4); // x: phase, y: speed, z: length, w: alphaSeed
+  const indices = new Uint16Array(count * 6);
+
+  const quadCorners = [
+    [-0.5, -0.5],
+    [ 0.5, -0.5],
+    [-0.5,  0.5],
+    [ 0.5,  0.5],
+  ];
+  const quadUvs = [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+    [1, 1],
+  ];
+
+  for (let i = 0; i < count; i++) {
+    const ox = (Math.random() - 0.5) * 2.35;
+    const oy = 1.15;
+    const oz = -0.35 + Math.random() * 0.90; // Depth-layered rain in front of & behind the shrine
+
+    const phase = Math.random();
+    const speed = 0.85 + Math.random() * 0.65;
+    const len = 0.065 + Math.random() * 0.075;
+    const alphaSeed = 0.35 + Math.random() * 0.65;
+
+    const vBase = i * 4;
+    for (let c = 0; c < 4; c++) {
+      const vi = vBase + c;
+      positions[vi * 3] = ox;
+      positions[vi * 3 + 1] = oy;
+      positions[vi * 3 + 2] = oz;
+
+      corners[vi * 2] = quadCorners[c][0];
+      corners[vi * 2 + 1] = quadCorners[c][1];
+
+      uvs[vi * 2] = quadUvs[c][0];
+      uvs[vi * 2 + 1] = quadUvs[c][1];
+
+      meta[vi * 4] = phase;
+      meta[vi * 4 + 1] = speed;
+      meta[vi * 4 + 2] = len;
+      meta[vi * 4 + 3] = alphaSeed;
+    }
+
+    const iBase = i * 6;
+    indices[iBase] = vBase;
+    indices[iBase + 1] = vBase + 1;
+    indices[iBase + 2] = vBase + 2;
+    indices[iBase + 3] = vBase + 1;
+    indices[iBase + 4] = vBase + 3;
+    indices[iBase + 5] = vBase + 2;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('aCorner', new THREE.BufferAttribute(corners, 2));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+
+  rainUniforms = {
+    uRainTime: { value: 0 },
+    uLoad: { value: 0 },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: rainUniforms,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    vertexShader: /* glsl */ `
+      attribute vec2 aCorner;
+      attribute vec4 aMeta;
+      uniform float uRainTime;
+      uniform float uLoad;
+
+      varying vec2 vUv;
+      varying float vAlpha;
+
+      void main() {
+        float phase = aMeta.x;
+        float speed = aMeta.y;
+        float streakLen = aMeta.z * (1.0 + uLoad * 0.25);
+        float alphaSeed = aMeta.w;
+
+        // Monotonic downward fall with slight wind slant matching the smoke drift
+        float life = fract(phase + uRainTime * 0.72 * speed);
+
+        vec3 center = position;
+        center.y -= life * 2.25;
+        center.x += life * 0.16;
+
+        // Thin slanted raindrop streak in view space
+        float width = 0.0042;
+        vec2 local = vec2(aCorner.x * width, aCorner.y * streakLen);
+        // Tilt streak slightly (~4 deg) along the wind fall vector
+        float slant = -0.07;
+        local.x += local.y * slant;
+
+        vec4 mvCenter = modelViewMatrix * vec4(center, 1.0);
+        mvCenter.xy += local;
+        gl_Position = projectionMatrix * mvCenter;
+
+        vUv = uv;
+        float edgeFade = smoothstep(0.0, 0.10, life) * (1.0 - smoothstep(0.85, 1.0, life));
+        vAlpha = edgeFade * alphaSeed * (0.24 + uLoad * 0.14);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      varying vec2 vUv;
+      varying float vAlpha;
+
+      void main() {
+        // Sharp thin horizontal profile & tapered vertical raindrop tail (brighter at bottom tip)
+        float horiz = 1.0 - abs(vUv.x * 2.0 - 1.0);
+        horiz = pow(max(horiz, 0.0), 1.8);
+        float vert = smoothstep(1.0, 0.15, vUv.y) * smoothstep(0.0, 0.18, vUv.y);
+        float a = horiz * vert * vAlpha;
+        if (a < 0.005) discard;
+
+        vec3 col = mix(vec3(0.58, 0.78, 0.90), vec3(0.86, 0.96, 1.0), 1.0 - vUv.y);
+        gl_FragColor = vec4(col, a);
+      }
+    `,
+  });
+
+  const rainMesh = new THREE.Mesh(geo, mat);
+  rainMesh.frustumCulled = false;
+  rainMesh.renderOrder = 12;
+  dioramaGroup.add(rainMesh);
+}
+
 // --- Resize ---
 function resize() {
   const w = window.innerWidth;
@@ -1397,6 +1542,10 @@ function animate() {
   if (emberUniforms) {
     emberUniforms.uSmokeTime.value = state.smokeTime;
     emberUniforms.uLoad.value = state.load;
+  }
+  if (rainUniforms) {
+    rainUniforms.uRainTime.value = state.smokeTime;
+    rainUniforms.uLoad.value = state.load;
   }
 
   postUniforms.uTime.value = t;
