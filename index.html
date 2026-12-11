@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#050608" />
   <title>GPU SHRINE // UNIT 01</title>
-  <link rel="stylesheet" href="style.css?v=17" />
+  <link rel="stylesheet" href="style.css?v=18" />
   <script type="importmap">
     {
       "imports": {
@@ -22,30 +22,35 @@
     <span>INITIALIZING ALLOCATION</span>
   </div>
 
-  <!-- Minimal brutalist registration corners (auto-hide with HUD) -->
-  <div class="hud frame-marks" id="hud-frame" aria-hidden="true">
-    <span class="corner tl"></span>
-    <span class="corner tr"></span>
-    <span class="corner bl"></span>
-    <span class="corner br"></span>
+  <!-- Provisional 1:1 authoritarian specimen frame (stays visible for clean 1:1 video capture) -->
+  <div class="capture-frame" id="capture-frame" aria-hidden="true">
+    <span class="fc tl"></span>
+    <span class="fc tr"></span>
+    <span class="fc bl"></span>
+    <span class="fc br"></span>
+    <span class="tick t"></span>
+    <span class="tick b"></span>
+    <span class="tick l"></span>
+    <span class="tick r"></span>
+
+    <div class="frame-stamp top-left">UNIT-01 // GPU SHRINE</div>
+    <div class="frame-stamp top-right">
+      <span class="rec-sq" id="heat-dot"></span>
+      <span id="tier-label">TIER 0 · $0.00</span>
+    </div>
+    <div class="frame-stamp bottom-left">QUOTA : UNLIMITED</div>
+    <div class="frame-stamp bottom-right" id="burn-readout">000.0 KWH</div>
   </div>
 
-  <!-- Auto-hiding authoritarian telemetry HUD -->
-  <header class="hud hud-top" id="hud-top">
-    <div class="plate">
-      <span class="rec-sq" id="heat-dot"></span>
-      <span id="tier-label">TIER 0 // $0.00</span>
-    </div>
-    <div class="plate muted" id="burn-readout">000.0 KWH</div>
-  </header>
-
+  <!-- Interactive controls (auto-hide after 3.5s idle for clean capture) -->
   <footer class="hud hud-bottom" id="hud-bottom">
     <button id="btn-compute" class="btn-edict" type="button">
       <span class="hazard-tab" aria-hidden="true"></span>
       <span class="edict-text">+ CLAIM FREE COMPUTE</span>
     </button>
+    <button id="btn-frame" class="btn-switch active" type="button">FRAME : ON</button>
   </footer>
 
-  <script type="module" src="main.js?v=17"></script>
+  <script type="module" src="main.js?v=18"></script>
 </body>
 </html>

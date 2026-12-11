@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '17';
+const VERSION = '18';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -55,10 +55,10 @@ const state = {
 // --- DOM ---
 const canvas = document.getElementById('canvas');
 const loaderEl = document.getElementById('loader');
-const hudFrame = document.getElementById('hud-frame');
-const hudTop = document.getElementById('hud-top');
+const captureFrame = document.getElementById('capture-frame');
 const hudBottom = document.getElementById('hud-bottom');
 const btnCompute = document.getElementById('btn-compute');
+const btnFrame = document.getElementById('btn-frame');
 const tierLabel = document.getElementById('tier-label');
 const burnReadout = document.getElementById('burn-readout');
 const heatDot = document.getElementById('heat-dot');
@@ -1400,8 +1400,6 @@ function markInteraction(nowSec) {
   state.lastInteraction = nowSec;
   if (state.autoMode) {
     state.autoMode = false;
-    hudFrame.classList.remove('auto-hidden');
-    hudTop.classList.remove('auto-hidden');
     hudBottom.classList.remove('auto-hidden');
   }
 }
@@ -1500,6 +1498,15 @@ window.addEventListener('pointercancel', () => {
   state.holdingCompute = false;
 });
 
+let showFrame = true;
+btnFrame.addEventListener('click', () => {
+  markInteraction(clock.elapsedTime);
+  showFrame = !showFrame;
+  captureFrame.classList.toggle('hidden', !showFrame);
+  btnFrame.classList.toggle('active', showFrame);
+  btnFrame.textContent = showFrame ? 'FRAME : ON' : 'FRAME : OFF';
+});
+
 // --- Zero-Fade Snappy Facial Expression Controller ---
 function updateExpressions(t, dt) {
   if (state.overloadSnapTimer > 0) {
@@ -1560,8 +1567,6 @@ function animate() {
   const idleFor = t - state.lastInteraction;
   if (!state.autoMode && !state.holdingCompute && activePointers.size === 0 && idleFor > IDLE_AUTO_DELAY) {
     state.autoMode = true;
-    hudFrame.classList.add('auto-hidden');
-    hudTop.classList.add('auto-hidden');
     hudBottom.classList.add('auto-hidden');
   }
 
@@ -1667,7 +1672,7 @@ function animate() {
   const highLoad = state.load > 0.35;
   heatDot.classList.toggle('hot', highLoad);
   btnCompute.classList.toggle('burning', highLoad);
-  tierLabel.textContent = highLoad ? 'QUOTA SURGE // $0.00' : 'TIER 0 // $0.00';
+  tierLabel.textContent = highLoad ? 'SURGE · $0.00' : 'TIER 0 · $0.00';
 
   renderer.setRenderTarget(renderTarget);
   renderer.render(scene, camera);
