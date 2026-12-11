@@ -76,6 +76,19 @@ body {
   to { opacity: 1; transform: scale(1.2); }
 }
 
+.hud {
+  transition: opacity 0.65s ease;
+}
+
+.hud.auto-hidden {
+  opacity: 0;
+  pointer-events: none !important;
+}
+
+.hud.auto-hidden * {
+  pointer-events: none !important;
+}
+
 .hud-top {
   position: fixed;
   top: max(14px, env(safe-area-inset-top));
