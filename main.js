@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '6';
+const VERSION = '7';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -602,27 +602,27 @@ async function buildDiorama() {
   loaderEl.classList.add('hidden');
 }
 
-// --- Realistic Volumetric 3D Smoke (Instanced Billboard Quads — no mobile gl_PointSize cap!) ---
+// --- Realistic Volumetric 3D Smoke (Instanced Billboard Quads) ---
 function buildVolumetricSmoke() {
-  const count = isMobile ? 84 : 114;
+  const count = isMobile ? 96 : 126;
   const basePlane = new THREE.PlaneGeometry(1, 1);
   const geo = new THREE.InstancedBufferGeometry();
-  geo.index = basePlane.index;
-  geo.attributes.position = basePlane.attributes.position;
-  geo.attributes.uv = basePlane.attributes.uv;
+  geo.setIndex(basePlane.getIndex());
+  geo.setAttribute('position', basePlane.getAttribute('position'));
+  geo.setAttribute('uv', basePlane.getAttribute('uv'));
 
   const origins = new Float32Array(count * 3);
   const meta = new Float32Array(count * 4); // x: phase, y: speed, z: sourceType (0=chimney, 1=head), w: random seed
 
   const emitters = [
-    // Chimneys (slightly forward in z so puffs rise cleanly out of mouths without mesh clipping)
-    { x: -0.42, y:  0.05, z:  0.03, spread: 0.035, type: 0.0 }, // Left twin chimney stacks
-    { x: -0.53, y: -0.06, z:  0.05, spread: 0.045, type: 0.0 }, // Left fan chiller unit
-    { x:  0.55, y:  0.03, z:  0.03, spread: 0.035, type: 0.0 }, // Right chimney stacks
+    // Chimneys (clear z-offset so smoke billows cleanly in front of chimney mouths)
+    { x: -0.44, y:  0.06, z:  0.12, spread: 0.040, type: 0.0 }, // Left twin chimney stacks
+    { x: -0.54, y: -0.05, z:  0.14, spread: 0.050, type: 0.0 }, // Left fan chiller unit
+    { x:  0.56, y:  0.04, z:  0.12, spread: 0.040, type: 0.0 }, // Right chimney stacks
     // Giant GPU head vents & cracked burning skull
-    { x:  0.11, y:  0.69, z:  0.07, spread: 0.070, type: 1.0 }, // Top cracked skull heatsink
-    { x:  0.09, y:  0.54, z:  0.09, spread: 0.055, type: 1.0 }, // Cracked forehead furnace
-    { x:  0.30, y:  0.46, z:  0.05, spread: 0.050, type: 1.0 }, // Right GPU rack side exhaust
+    { x:  0.10, y:  0.70, z:  0.14, spread: 0.075, type: 1.0 }, // Top cracked skull heatsink
+    { x:  0.09, y:  0.55, z:  0.16, spread: 0.060, type: 1.0 }, // Cracked forehead furnace
+    { x:  0.30, y:  0.48, z:  0.12, spread: 0.055, type: 1.0 }, // Right GPU rack side exhaust
   ];
 
   for (let i = 0; i < count; i++) {
@@ -651,6 +651,7 @@ function buildVolumetricSmoke() {
     transparent: true,
     depthTest: true,
     depthWrite: false,
+    side: THREE.DoubleSide,
     blending: THREE.NormalBlending,
     vertexShader: /* glsl */ `
       attribute vec3 aOrigin;
@@ -674,16 +675,16 @@ function buildVolumetricSmoke() {
         float life = fract(phase + uTime * rate);
 
         vec3 center = aOrigin;
-        float riseH = (isHead > 0.5 ? 0.34 : 0.40) * (1.0 + uLoad * 0.75);
+        float riseH = (isHead > 0.5 ? 0.36 : 0.44) * (1.0 + uLoad * 0.75);
         center.y += life * riseH;
 
         // Organic turbulent curl & gentle breeze drift
-        float drift = (0.045 + uLoad * 0.05) * life;
-        center.x += drift + sin(uTime * 1.15 + seed + life * 4.0) * (0.022 + life * 0.04);
+        float drift = (0.055 + uLoad * 0.06) * life;
+        center.x += drift + sin(uTime * 1.15 + seed + life * 4.0) * (0.025 + life * 0.045);
         center.z += cos(uTime * 0.95 + seed * 1.3 + life * 3.2) * (0.015 + life * 0.025);
 
         // World-space puff size (grows smoothly as it rises; bigger & denser under compute load)
-        float quadSize = (0.11 + life * 0.22) * (0.88 + uLoad * 0.50);
+        float quadSize = (0.14 + life * 0.28) * (0.92 + uLoad * 0.55);
 
         // Camera-facing billboard in view space
         vec4 mvCenter = modelViewMatrix * vec4(center, 1.0);
@@ -743,20 +744,21 @@ function buildVolumetricSmoke() {
         float sn = sin(vAngle);
         vec2 rc = mat2(cs, -sn, sn, cs) * c;
 
-        float cloud = fbm(rc * 2.5 + vec2(vSeed, vSeed * 0.7));
-        float shape = smoothstep(1.0, 0.12, r) * smoothstep(0.18, 0.74, cloud);
+        float cloud = fbm(rc * 2.2 + vec2(vSeed, vSeed * 0.7));
+        float radial = smoothstep(1.0, 0.14, r);
+        float shape = smoothstep(0.14, 0.68, cloud * radial * 1.65);
 
-        float envelope = smoothstep(0.0, 0.16, vLife) * (1.0 - smoothstep(0.42, 1.0, vLife));
+        float envelope = smoothstep(0.0, 0.14, vLife) * (1.0 - smoothstep(0.42, 1.0, vLife));
 
         // Clearly visible wispy steam at idle -> thick billowing exhaust under compute load
-        float density = vType > 0.5 ? (0.16 + uLoad * 0.44) : (0.28 + uLoad * 0.40);
-        float alpha = clamp(shape * envelope * density, 0.0, 0.72);
+        float density = vType > 0.5 ? (0.34 + uLoad * 0.48) : (0.46 + uLoad * 0.42);
+        float alpha = clamp(shape * envelope * density, 0.0, 0.78);
         if (alpha < 0.01) discard;
 
         // Soft cool-gray chimney steam; warm orange underglow on smoke rising from cracked GPU head
-        vec3 chimneyCol = mix(vec3(0.68, 0.72, 0.76), vec3(0.44, 0.47, 0.52), vLife);
-        vec3 headWarm = mix(vec3(0.95, 0.48, 0.20), vec3(0.46, 0.46, 0.50), smoothstep(0.0, 0.55, vLife));
-        vec3 col = vType > 0.5 ? mix(chimneyCol, headWarm, 0.30 + uLoad * 0.58) : chimneyCol;
+        vec3 chimneyCol = mix(vec3(0.76, 0.80, 0.86), vec3(0.42, 0.46, 0.52), vLife);
+        vec3 headWarm = mix(vec3(1.0, 0.52, 0.20), vec3(0.52, 0.52, 0.56), smoothstep(0.0, 0.58, vLife));
+        vec3 col = vType > 0.5 ? mix(chimneyCol, headWarm, 0.35 + uLoad * 0.55) : chimneyCol;
 
         gl_FragColor = vec4(col, alpha);
       }
@@ -765,6 +767,7 @@ function buildVolumetricSmoke() {
 
   const smokeMesh = new THREE.Mesh(geo, mat);
   smokeMesh.frustumCulled = false;
+  smokeMesh.renderOrder = 10;
   dioramaGroup.add(smokeMesh);
 }
 
