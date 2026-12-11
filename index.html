@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#050608" />
-  <title>GPU SHRINE</title>
-  <link rel="stylesheet" href="style.css?v=15" />
+  <title>GPU SHRINE // UNIT 01</title>
+  <link rel="stylesheet" href="style.css?v=16" />
   <script type="importmap">
     {
       "imports": {
@@ -18,26 +18,35 @@
   <canvas id="canvas"></canvas>
 
   <div id="loader">
-    <div class="loader-dot"></div>
-    <span>LOADING SHRINE</span>
+    <div class="loader-bar"></div>
+    <span>INITIALIZING ALLOCATION</span>
   </div>
 
-  <!-- Auto-hiding minimal HUD (fades out completely in idle auto-capture mode) -->
+  <!-- Minimal brutalist registration corners (auto-hide with HUD) -->
+  <div class="hud frame-marks" id="hud-frame" aria-hidden="true">
+    <span class="corner tl"></span>
+    <span class="corner tr"></span>
+    <span class="corner bl"></span>
+    <span class="corner br"></span>
+  </div>
+
+  <!-- Auto-hiding authoritarian telemetry HUD -->
   <header class="hud hud-top" id="hud-top">
-    <div class="stat-pill">
-      <span class="dot" id="heat-dot"></span>
-      <span id="tier-label">FREE TIER · $0.00</span>
+    <div class="plate">
+      <span class="rec-sq" id="heat-dot"></span>
+      <span id="tier-label">TIER 0 // $0.00</span>
     </div>
-    <div class="stat-pill subtle" id="burn-readout">0.0 kWh</div>
+    <div class="plate muted" id="burn-readout">000.0 KWH</div>
   </header>
 
   <footer class="hud hud-bottom" id="hud-bottom">
-    <button id="btn-compute" class="btn-primary" type="button">+ FREE COMPUTE</button>
-    <div class="toggles">
-      <button id="btn-pixel" class="btn-chip active" type="button">PIXEL</button>
-    </div>
+    <button id="btn-compute" class="btn-edict" type="button">
+      <span class="hazard-tab" aria-hidden="true"></span>
+      <span class="edict-text">+ CLAIM FREE COMPUTE</span>
+    </button>
+    <button id="btn-pixel" class="btn-switch active" type="button">PIXEL : ON</button>
   </footer>
 
-  <script type="module" src="main.js?v=15"></script>
+  <script type="module" src="main.js?v=16"></script>
 </body>
 </html>

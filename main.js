@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '15';
+const VERSION = '16';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -56,6 +56,7 @@ const state = {
 // --- DOM ---
 const canvas = document.getElementById('canvas');
 const loaderEl = document.getElementById('loader');
+const hudFrame = document.getElementById('hud-frame');
 const hudTop = document.getElementById('hud-top');
 const hudBottom = document.getElementById('hud-bottom');
 const btnCompute = document.getElementById('btn-compute');
@@ -143,12 +144,7 @@ const postMaterial = new THREE.ShaderMaterial({
     vec3 sampleCell(vec2 uv) {
       if (uPixelMode > 0.5) {
         vec2 cell = (floor(uv * uArtRes) + 0.5) / uArtRes;
-        vec2 o = uTexel * 0.5;
-        vec3 s0 = texture2D(tDiffuse, cell + vec2(-o.x, -o.y)).rgb;
-        vec3 s1 = texture2D(tDiffuse, cell + vec2( o.x, -o.y)).rgb;
-        vec3 s2 = texture2D(tDiffuse, cell + vec2(-o.x,  o.y)).rgb;
-        vec3 s3 = texture2D(tDiffuse, cell + vec2( o.x,  o.y)).rgb;
-        return (s0 + s1 + s2 + s3) * 0.25;
+        return texture2D(tDiffuse, cell).rgb;
       }
       return texture2D(tDiffuse, uv).rgb;
     }
@@ -1336,8 +1332,8 @@ function resize() {
   state.baseCamZ = 2.94 / Math.max(fitAspect, 0.45);
 
   if (state.pixelMode) {
-    // Exaggerated chunky 16-bit pixel grid (150px mobile / 185px desktop), 2x supersampled
-    const artShort = isMobile ? 150 : 185;
+    // Razor-sharp 1:1 NearestFilter pixel grid (no blurring average!)
+    const artShort = isMobile ? 200 : 250;
     let artW, artH;
     if (w < h) {
       artW = artShort;
@@ -1346,14 +1342,18 @@ function resize() {
       artH = artShort;
       artW = Math.round((artShort * w) / h);
     }
-    const rtW = artW * 2;
-    const rtH = artH * 2;
-    renderTarget.setSize(rtW, rtH);
+    renderTarget.texture.minFilter = THREE.NearestFilter;
+    renderTarget.texture.magFilter = THREE.NearestFilter;
+    renderTarget.texture.needsUpdate = true;
+    renderTarget.setSize(artW, artH);
     postUniforms.uArtRes.value.set(artW, artH);
-    postUniforms.uTexel.value.set(1 / rtW, 1 / rtH);
+    postUniforms.uTexel.value.set(1 / artW, 1 / artH);
   } else {
     const rtW = Math.round(w * dpr);
     const rtH = Math.round(h * dpr);
+    renderTarget.texture.minFilter = THREE.LinearFilter;
+    renderTarget.texture.magFilter = THREE.LinearFilter;
+    renderTarget.texture.needsUpdate = true;
     renderTarget.setSize(rtW, rtH);
     postUniforms.uArtRes.value.set(rtW, rtH);
     postUniforms.uTexel.value.set(1 / rtW, 1 / rtH);
@@ -1376,6 +1376,7 @@ function markInteraction(nowSec) {
   state.lastInteraction = nowSec;
   if (state.autoMode) {
     state.autoMode = false;
+    hudFrame.classList.remove('auto-hidden');
     hudTop.classList.remove('auto-hidden');
     hudBottom.classList.remove('auto-hidden');
   }
@@ -1479,6 +1480,7 @@ btnPixel.addEventListener('click', () => {
   markInteraction(clock.elapsedTime);
   state.pixelMode = !state.pixelMode;
   btnPixel.classList.toggle('active', state.pixelMode);
+  btnPixel.textContent = state.pixelMode ? 'PIXEL : ON' : 'PIXEL : OFF';
   postUniforms.uPixelMode.value = state.pixelMode ? 1.0 : 0.0;
   resize();
 });
@@ -1543,6 +1545,7 @@ function animate() {
   const idleFor = t - state.lastInteraction;
   if (!state.autoMode && !state.holdingCompute && activePointers.size === 0 && idleFor > IDLE_AUTO_DELAY) {
     state.autoMode = true;
+    hudFrame.classList.add('auto-hidden');
     hudTop.classList.add('auto-hidden');
     hudBottom.classList.add('auto-hidden');
   }
@@ -1645,11 +1648,11 @@ function animate() {
   postUniforms.uTime.value = t;
   postUniforms.uGlitch.value = state.glitch;
 
-  burnReadout.textContent = `${state.kwh.toFixed(1)} kWh`;
+  burnReadout.textContent = `${state.kwh.toFixed(1).padStart(5, '0')} KWH`;
   const highLoad = state.load > 0.35;
   heatDot.classList.toggle('hot', highLoad);
   btnCompute.classList.toggle('burning', highLoad);
-  tierLabel.textContent = highLoad ? 'MAX FLOW · $0.00' : 'FREE TIER · $0.00';
+  tierLabel.textContent = highLoad ? 'QUOTA SURGE // $0.00' : 'TIER 0 // $0.00';
 
   renderer.setRenderTarget(renderTarget);
   renderer.render(scene, camera);
