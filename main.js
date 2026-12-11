@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '10';
+const VERSION = '11';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -457,66 +457,92 @@ async function buildDiorama() {
         col = mix(col, vec3(0.0196, 0.0235, 0.0314), bakedSmokeFade);
         col *= 1.0 - smoothstep(0.45, 1.0, vSteep) * 0.30;
 
-        // --- HIGH-DYNAMISM MONOTONIC FALLING WATER & POOL (BLUE MASK, ZERO TEXTURE SEAMS) ---
+        // --- HIGH-DYNAMISM MONOTONIC FLOW-MAP WATER & POOL (SEAMLESS & REALISTIC SPEED) ---
         if (isLiquid > 0.02) {
           float waterLum = dot(baseCol, vec3(0.299, 0.587, 0.114));
           float ft = uFlowTime;
 
           if (isWaterfall > 0.05) {
-            // Domain-warped downward-streaming water ribbons (both dark troughs & bright frothy crests!)
-            float warp = (vnoise(vec2(vUv.x * 36.0, vUv.y * 14.0 + ft * 4.5)) - 0.5) * 1.4;
-            float n1 = fbm(vec2(vUv.x * 64.0 + warp, vUv.y * 10.0 + ft * 6.2));
-            float n2 = fbm(vec2(vUv.x * 118.0 - warp * 0.8 + 3.1, vUv.y * 18.0 + ft * 9.8));
-            float n3 = vnoise(vec2(vUv.x * 165.0 + 7.4, vUv.y * 28.0 + ft * 13.5));
+            // Feather advection smoothly to 0 near the top/bottom of each stream so it NEVER pulls lip/eyelid seams!
+            float safeUp1 = smoothstep(0.35, 0.70, texture2D(tMask, vUv + vec2(0.0, 0.014)).b);
+            float safeUp2 = smoothstep(0.35, 0.70, texture2D(tMask, vUv + vec2(0.0, 0.026)).b);
+            float flowSafe = safeUp1 * safeUp2;
+
+            // Dual-phase ping-pong UV advection using strictly monotonic ft (NEVER reverses!)
+            float pA = fract(ft * 0.95);
+            float pB = fract(ft * 0.95 + 0.5);
+            float blend = abs(2.0 * pA - 1.0);
+
+            float flowDist = 0.022 * flowSafe;
+            float swayA = (vnoise(vec2(vUv.x * 42.0, vUv.y * 16.0 + ft * 2.4)) - 0.5) * 0.0024 * flowSafe;
+            float swayB = (vnoise(vec2(vUv.x * 42.0 + 7.1, vUv.y * 16.0 + ft * 2.4)) - 0.5) * 0.0024 * flowSafe;
+
+            vec2 uvA = vUv + vec2(swayA, pA * flowDist);
+            vec2 uvB = vUv + vec2(swayB, pB * flowDist);
+
+            vec3 wA = texture2D(tMask, uvA).b > 0.35 ? sampleScene(uvA) : baseCol;
+            vec3 wB = texture2D(tMask, uvB).b > 0.35 ? sampleScene(uvB) : baseCol;
+            vec3 advected = mix(wA, wB, blend);
+
+            // Domain-warped downward-streaming water ribbons (both subtle troughs & bright frothy crests)
+            float warp = (vnoise(vec2(vUv.x * 36.0, vUv.y * 14.0 + ft * 3.2)) - 0.5) * 1.2;
+            float n1 = fbm(vec2(vUv.x * 64.0 + warp, vUv.y * 10.0 + ft * 4.6));
+            float n2 = fbm(vec2(vUv.x * 118.0 - warp * 0.8 + 3.1, vUv.y * 18.0 + ft * 7.2));
+            float n3 = vnoise(vec2(vUv.x * 165.0 + 7.4, vUv.y * 28.0 + ft * 9.8));
 
             float flowVal = n1 * 0.55 + n2 * 0.35 + n3 * 0.22;
-
-            // Modulate base luminance with downward-moving troughs & bright crests for unmistakable flow
-            float troughShade = mix(0.80, 1.14, smoothstep(0.22, 0.78, flowVal));
-            vec3 dynCol = col * mix(1.0, troughShade, isLiquid * isWaterfall);
-
-            // Bright aerated white-cyan foam streaks & crisp specular glints rushing downward
+            float troughShade = mix(0.84, 1.12, smoothstep(0.22, 0.78, flowVal));
             float foam = smoothstep(0.50 - uLoad * 0.12, 0.86, flowVal);
             float glint = pow(smoothstep(0.68, 0.96, n3), 2.5);
             float cling = 0.60 + 0.40 * smoothstep(0.20, 0.85, waterLum);
 
-            vec3 waterAdd = vec3(0.82, 0.98, 1.0) * foam * (0.28 + uLoad * 0.30) * cling
-                          + vec3(1.0) * glint * (0.34 + uLoad * 0.28);
+            vec3 waterfallCol = advected * troughShade
+              + vec3(0.84, 0.98, 1.0) * foam * (0.24 + uLoad * 0.28) * cling
+              + vec3(1.0) * glint * (0.30 + uLoad * 0.24);
 
-            col = dynCol + waterAdd * isLiquid * isWaterfall;
+            col = mix(col, waterfallCol, isLiquid * isWaterfall);
           }
 
           if (isWaterfall < 0.95) {
-            // Pool: lively outward monotonic ripples, churning caustics & aerated splash foam
+            // Pool: outward radial flow-map advection + monotonic ripples + aerated splash foam
             vec2 cMain = vec2(0.45, 0.30);
             vec2 cLeft = vec2(0.37, 0.32);
             vec2 cRight = vec2(0.53, 0.31);
+
+            vec2 dir = normalize((vUv - cMain) + vec2(0.0001));
+            float pA = fract(ft * 0.58);
+            float pB = fract(ft * 0.58 + 0.5);
+            float blend = abs(2.0 * pA - 1.0);
+
+            vec2 pUvA = vUv - dir * pA * 0.012;
+            vec2 pUvB = vUv - dir * pB * 0.012;
+            vec3 pColA = texture2D(tMask, pUvA).b > 0.35 ? sampleScene(pUvA) : baseCol;
+            vec3 pColB = texture2D(tMask, pUvB).b > 0.35 ? sampleScene(pUvB) : baseCol;
+            vec3 poolAdv = mix(pColA, pColB, blend);
 
             float dMain = length((vUv - cMain) * vec2(1.0, 1.55));
             float dLeft = length((vUv - cLeft) * vec2(1.0, 1.55));
             float dRight = length((vUv - cRight) * vec2(1.0, 1.55));
 
-            float rMain = 0.5 + 0.5 * sin(dMain * 125.0 - ft * 7.2);
-            float rLeft = 0.5 + 0.5 * sin(dLeft * 145.0 - ft * 6.4);
-            float rRight = 0.5 + 0.5 * sin(dRight * 145.0 - ft * 6.6);
+            float rMain = 0.5 + 0.5 * sin(dMain * 120.0 - ft * 5.8);
+            float rLeft = 0.5 + 0.5 * sin(dLeft * 140.0 - ft * 5.2);
+            float rRight = 0.5 + 0.5 * sin(dRight * 140.0 - ft * 5.4);
             float ripples = rMain * exp(-dMain * 6.4) + rLeft * exp(-dLeft * 9.0) + rRight * exp(-dRight * 9.0);
 
-            float c1 = fbm(vec2(vUv.x * 42.0 + ft * 0.65, vUv.y * 50.0 - ft * 0.78));
-            float c2 = fbm(vec2(vUv.x * 58.0 - ft * 0.52, vUv.y * 62.0 + ft * 0.58));
+            float c1 = fbm(vec2(vUv.x * 42.0 + ft * 0.55, vUv.y * 50.0 - ft * 0.65));
+            float c2 = fbm(vec2(vUv.x * 58.0 - ft * 0.42, vUv.y * 62.0 + ft * 0.48));
             float caustic = smoothstep(0.42, 0.82, c1 * 0.55 + c2 * 0.55);
 
-            // Subtle wave trough/crest contrast across the glowing pool
-            float poolContrast = mix(0.86, 1.12, clamp(ripples * 0.75 + caustic * 0.45, 0.0, 1.0));
-            col *= mix(1.0, poolContrast, isLiquid * (1.0 - isWaterfall));
-
+            float poolContrast = mix(0.88, 1.12, clamp(ripples * 0.75 + caustic * 0.45, 0.0, 1.0));
             float foamRadius = mix(22.0, 13.5, uLoad);
-            float foamNoise = 0.48 + 0.52 * fbm(vUv * 82.0 - vec2(0.0, ft * 4.5));
+            float foamNoise = 0.48 + 0.52 * fbm(vUv * 82.0 - vec2(0.0, ft * 3.6));
             float splashFoam = (exp(-dMain * foamRadius) + exp(-dLeft * (foamRadius + 7.0)) + exp(-dRight * (foamRadius + 7.0))) * foamNoise;
 
-            vec3 poolAdd = vec3(0.48, 0.96, 1.0) * (ripples * (0.28 + uLoad * 0.22) + caustic * 0.20)
-                         + vec3(0.94, 0.99, 1.0) * splashFoam * (0.40 + uLoad * 0.42);
+            vec3 poolCol = poolAdv * poolContrast
+              + vec3(0.48, 0.96, 1.0) * (ripples * (0.26 + uLoad * 0.20) + caustic * 0.18)
+              + vec3(0.94, 0.99, 1.0) * splashFoam * (0.38 + uLoad * 0.40);
 
-            col += poolAdd * isLiquid * (1.0 - isWaterfall);
+            col = mix(col, poolCol, isLiquid * (1.0 - isWaterfall));
           }
         }
 
@@ -836,7 +862,7 @@ function buildFallingDrops() {
       varying float vAlpha;
 
       void main() {
-        float life = fract(aFall.x + uFlowTime * aFall.y * 1.45);
+        float life = fract(aFall.x + uFlowTime * aFall.y * 1.05);
         vec3 p = position;
         p.y -= (life * 0.38 + life * life * 0.62) * aFall.z;
         p.x -= life * 0.02;
@@ -1324,9 +1350,9 @@ function animate() {
   state.glitch = Math.max(0.0, state.glitch - dt * 4.5);
   state.kwh += dt * (0.9 + state.load * 58.0);
 
-  // Strictly monotonic integrated physics clocks (NEVER run backwards when load drops!)
-  state.flowTime += dt * (1.0 + state.load * 1.25);
-  state.smokeTime += dt * (1.0 + state.load * 1.15);
+  // Strictly monotonic integrated physics clocks capped to realistic physical gravity
+  state.flowTime += dt * (0.72 + state.load * 0.45);
+  state.smokeTime += dt * (0.95 + state.load * 0.90);
 
   state.yaw += (desiredYaw - state.yaw) * Math.min(1.0, dt * 5.5);
   state.pitch += (desiredPitch - state.pitch) * Math.min(1.0, dt * 5.5);
@@ -1382,6 +1408,24 @@ function animate() {
   renderer.render(postScene, postCamera);
 }
 
+// --- Screen Wake Lock (prevents mobile screen from sleeping during idle auto-capture) ---
+let wakeLock = null;
+async function requestWakeLock() {
+  if (!('wakeLock' in navigator) || document.hidden) return;
+  try {
+    if (wakeLock && !wakeLock.released) return;
+    wakeLock = await navigator.wakeLock.request('screen');
+  } catch (_) {
+    // Ignored if browser requires user gesture or battery saver blocks it
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) requestWakeLock();
+});
+window.addEventListener('pointerdown', requestWakeLock, { passive: true });
+
 buildDiorama().then(() => {
+  requestWakeLock();
   animate();
 });
