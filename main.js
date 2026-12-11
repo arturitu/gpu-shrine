@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '9';
+const VERSION = '10';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -457,28 +457,37 @@ async function buildDiorama() {
         col = mix(col, vec3(0.0196, 0.0235, 0.0314), bakedSmokeFade);
         col *= 1.0 - smoothstep(0.45, 1.0, vSteep) * 0.30;
 
-        // --- REALISTIC MONOTONIC FALLING WATER & POOL (BLUE MASK, ZERO TEXTURE SEAMS) ---
+        // --- HIGH-DYNAMISM MONOTONIC FALLING WATER & POOL (BLUE MASK, ZERO TEXTURE SEAMS) ---
         if (isLiquid > 0.02) {
           float waterLum = dot(baseCol, vec3(0.299, 0.587, 0.114));
+          float ft = uFlowTime;
 
           if (isWaterfall > 0.05) {
-            // Strictly downward-scrolling specular water sheen & fine aerated foam ribbons
-            float ft = uFlowTime;
-            float n1 = fbm(vec2(vUv.x * 68.0, vUv.y * 12.0 + ft * 4.8));
-            float n2 = fbm(vec2(vUv.x * 115.0 + 3.1, vUv.y * 20.0 + ft * 7.6));
-            float ridge = smoothstep(0.46 - uLoad * 0.10, 0.86, n1 * 0.6 + n2 * 0.45);
-            float glint = pow(smoothstep(0.70, 0.96, n2), 3.0);
+            // Domain-warped downward-streaming water ribbons (both dark troughs & bright frothy crests!)
+            float warp = (vnoise(vec2(vUv.x * 36.0, vUv.y * 14.0 + ft * 4.5)) - 0.5) * 1.4;
+            float n1 = fbm(vec2(vUv.x * 64.0 + warp, vUv.y * 10.0 + ft * 6.2));
+            float n2 = fbm(vec2(vUv.x * 118.0 - warp * 0.8 + 3.1, vUv.y * 18.0 + ft * 9.8));
+            float n3 = vnoise(vec2(vUv.x * 165.0 + 7.4, vUv.y * 28.0 + ft * 13.5));
 
-            // Cling naturally to the real bright water ridges so it looks physically illuminated
-            float cling = 0.55 + 0.45 * smoothstep(0.25, 0.85, waterLum);
-            vec3 waterSheen = vec3(0.84, 0.98, 1.0) * ridge * (0.16 + uLoad * 0.22) * cling
-                            + vec3(1.0) * glint * (0.22 + uLoad * 0.20);
+            float flowVal = n1 * 0.55 + n2 * 0.35 + n3 * 0.22;
 
-            col += waterSheen * isLiquid * isWaterfall;
+            // Modulate base luminance with downward-moving troughs & bright crests for unmistakable flow
+            float troughShade = mix(0.80, 1.14, smoothstep(0.22, 0.78, flowVal));
+            vec3 dynCol = col * mix(1.0, troughShade, isLiquid * isWaterfall);
+
+            // Bright aerated white-cyan foam streaks & crisp specular glints rushing downward
+            float foam = smoothstep(0.50 - uLoad * 0.12, 0.86, flowVal);
+            float glint = pow(smoothstep(0.68, 0.96, n3), 2.5);
+            float cling = 0.60 + 0.40 * smoothstep(0.20, 0.85, waterLum);
+
+            vec3 waterAdd = vec3(0.82, 0.98, 1.0) * foam * (0.28 + uLoad * 0.30) * cling
+                          + vec3(1.0) * glint * (0.34 + uLoad * 0.28);
+
+            col = dynCol + waterAdd * isLiquid * isWaterfall;
           }
 
           if (isWaterfall < 0.95) {
-            // Pool: outward monotonic ripples from the 3 splash zones + soft white aerated foam
+            // Pool: lively outward monotonic ripples, churning caustics & aerated splash foam
             vec2 cMain = vec2(0.45, 0.30);
             vec2 cLeft = vec2(0.37, 0.32);
             vec2 cRight = vec2(0.53, 0.31);
@@ -487,20 +496,25 @@ async function buildDiorama() {
             float dLeft = length((vUv - cLeft) * vec2(1.0, 1.55));
             float dRight = length((vUv - cRight) * vec2(1.0, 1.55));
 
-            float ft = uFlowTime;
-            float rMain = 0.5 + 0.5 * sin(dMain * 115.0 - ft * 5.8);
-            float rLeft = 0.5 + 0.5 * sin(dLeft * 135.0 - ft * 5.1);
-            float rRight = 0.5 + 0.5 * sin(dRight * 135.0 - ft * 5.3);
-            float ripples = rMain * exp(-dMain * 7.2) + rLeft * exp(-dLeft * 10.0) + rRight * exp(-dRight * 10.0);
+            float rMain = 0.5 + 0.5 * sin(dMain * 125.0 - ft * 7.2);
+            float rLeft = 0.5 + 0.5 * sin(dLeft * 145.0 - ft * 6.4);
+            float rRight = 0.5 + 0.5 * sin(dRight * 145.0 - ft * 6.6);
+            float ripples = rMain * exp(-dMain * 6.4) + rLeft * exp(-dLeft * 9.0) + rRight * exp(-dRight * 9.0);
 
-            float foamRadius = mix(26.0, 16.0, uLoad);
-            float foamNoise = 0.55 + 0.45 * fbm(vUv * 72.0 - vec2(0.0, ft * 3.2));
-            float splashFoam = (exp(-dMain * foamRadius) + exp(-dLeft * (foamRadius + 8.0)) + exp(-dRight * (foamRadius + 8.0))) * foamNoise;
+            float c1 = fbm(vec2(vUv.x * 42.0 + ft * 0.65, vUv.y * 50.0 - ft * 0.78));
+            float c2 = fbm(vec2(vUv.x * 58.0 - ft * 0.52, vUv.y * 62.0 + ft * 0.58));
+            float caustic = smoothstep(0.42, 0.82, c1 * 0.55 + c2 * 0.55);
 
-            float caustic = fbm(vec2(vUv.x * 38.0 + ft * 0.35, vUv.y * 46.0 - ft * 0.42));
+            // Subtle wave trough/crest contrast across the glowing pool
+            float poolContrast = mix(0.86, 1.12, clamp(ripples * 0.75 + caustic * 0.45, 0.0, 1.0));
+            col *= mix(1.0, poolContrast, isLiquid * (1.0 - isWaterfall));
 
-            vec3 poolAdd = vec3(0.45, 0.96, 1.0) * (ripples * (0.18 + uLoad * 0.14) + smoothstep(0.48, 0.84, caustic) * 0.12)
-                         + vec3(0.92, 0.99, 1.0) * splashFoam * (0.30 + uLoad * 0.38);
+            float foamRadius = mix(22.0, 13.5, uLoad);
+            float foamNoise = 0.48 + 0.52 * fbm(vUv * 82.0 - vec2(0.0, ft * 4.5));
+            float splashFoam = (exp(-dMain * foamRadius) + exp(-dLeft * (foamRadius + 7.0)) + exp(-dRight * (foamRadius + 7.0))) * foamNoise;
+
+            vec3 poolAdd = vec3(0.48, 0.96, 1.0) * (ripples * (0.28 + uLoad * 0.22) + caustic * 0.20)
+                         + vec3(0.94, 0.99, 1.0) * splashFoam * (0.40 + uLoad * 0.42);
 
             col += poolAdd * isLiquid * (1.0 - isWaterfall);
           }
@@ -671,14 +685,15 @@ function buildVolumetricSmoke() {
         float life = fract(phase + uSmokeTime * 0.17 * speed);
 
         vec3 center = position;
-        float riseH = (isHead > 0.5 ? 0.34 : 0.42) * (1.0 + uLoad * 0.65);
+        float riseH = (isHead > 0.5 ? 0.32 : 0.42) * (1.0 + uLoad * 0.65);
         center.y += life * riseH;
 
-        float drift = (0.05 + uLoad * 0.05) * life;
-        center.x += drift + sin(uSmokeTime * 1.1 + seed + life * 4.0) * (0.022 + life * 0.04);
-        center.z += cos(uSmokeTime * 0.9 + seed * 1.3 + life * 3.2) * (0.015 + life * 0.025);
+        // Narrower organic plume fanning out gently like painted miniature steam
+        float drift = (0.045 + uLoad * 0.045) * life * life;
+        center.x += drift + sin(uSmokeTime * 1.05 + seed + life * 3.6) * (0.014 + life * 0.032);
+        center.z += cos(uSmokeTime * 0.85 + seed * 1.3 + life * 2.8) * (0.010 + life * 0.020);
 
-        float quadSize = (0.13 + life * 0.26) * (0.90 + uLoad * 0.50);
+        float quadSize = (0.075 + life * 0.22) * (0.88 + uLoad * 0.48);
 
         vec4 mvCenter = modelViewMatrix * vec4(center, 1.0);
         mvCenter.xy += aCorner * quadSize;
@@ -687,7 +702,7 @@ function buildVolumetricSmoke() {
         vUv = uv;
         vLife = life;
         vType = isHead;
-        vAngle = seed + life * (seed > 3.14 ? 1.0 : -1.0);
+        vAngle = seed + life * (seed > 3.14 ? 0.85 : -0.85);
         vSeed = seed;
       }
     `,
@@ -720,7 +735,7 @@ function buildVolumetricSmoke() {
       float fbm(vec2 p) {
         float v = 0.0;
         float a = 0.5;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
           v += a * vnoise(p);
           p *= 2.04;
           a *= 0.5;
@@ -737,21 +752,33 @@ function buildVolumetricSmoke() {
         float sn = sin(vAngle);
         vec2 rc = mat2(cs, -sn, sn, cs) * c;
 
-        float cloud = fbm(rc * 2.3 + vec2(vSeed, vSeed * 0.7));
-        float radial = smoothstep(1.0, 0.14, r);
-        float shape = smoothstep(0.18, 0.72, cloud * radial * 1.55);
+        // Soft painterly billowing cloud volume with subtle 3D directional lighting
+        float cloud = fbm(rc * 2.4 + vec2(vSeed, vSeed * 0.7));
+        float detail = fbm(rc * 4.8 - vec2(vSeed * 0.5, vLife * 1.4));
+        float radial = smoothstep(1.0, 0.12, r);
+        float puff = smoothstep(0.16, 0.72, (cloud * 0.75 + detail * 0.35) * radial * 1.6);
 
-        float envelope = smoothstep(0.0, 0.15, vLife) * (1.0 - smoothstep(0.42, 1.0, vLife));
+        float envelope = smoothstep(0.0, 0.14, vLife) * (1.0 - smoothstep(0.45, 1.0, vLife));
 
-        // Realistic wispy steam at idle -> thicker billowing smoke under compute load
-        float density = vType > 0.5 ? (0.20 + uLoad * 0.42) : (0.30 + uLoad * 0.36);
-        float alpha = clamp(shape * envelope * density, 0.0, 0.68);
+        // Directional puff shading (warm rim on top-left, soft soot shadow on bottom-right)
+        float lightGrad = clamp(0.5 + c.y * 0.45 - c.x * 0.25 + (detail - 0.5) * 0.35, 0.0, 1.0);
+
+        // Warm dusty-taupe/beige industrial smoke matching the illustration palette
+        vec3 chimneyShadow = vec3(0.24, 0.21, 0.19);
+        vec3 chimneyLit    = vec3(0.66, 0.60, 0.54);
+        vec3 chimneyCol = mix(chimneyShadow, chimneyLit, lightGrad) * mix(1.0, 0.62, vLife);
+
+        // Cracked GPU head smoke: warm orange firelight glowing from underneath, cooling to warm soot above
+        vec3 headFire = vec3(1.0, 0.46, 0.16);
+        vec3 headSoot = mix(vec3(0.22, 0.19, 0.18), vec3(0.56, 0.50, 0.46), lightGrad);
+        float underGlow = (1.0 - smoothstep(0.0, 0.58, vLife)) * clamp(0.65 - c.y * 0.5, 0.0, 1.0);
+        vec3 headCol = mix(headSoot, headFire, underGlow * (0.45 + uLoad * 0.50));
+
+        float density = vType > 0.5 ? (0.24 + uLoad * 0.44) : (0.34 + uLoad * 0.38);
+        float alpha = clamp(puff * envelope * density, 0.0, 0.70);
         if (alpha < 0.01) discard;
 
-        vec3 chimneyCol = mix(vec3(0.66, 0.70, 0.76), vec3(0.38, 0.42, 0.48), vLife);
-        vec3 headWarm = mix(vec3(0.95, 0.46, 0.18), vec3(0.46, 0.46, 0.50), smoothstep(0.0, 0.58, vLife));
-        vec3 col = vType > 0.5 ? mix(chimneyCol, headWarm, 0.32 + uLoad * 0.55) : chimneyCol;
-
+        vec3 col = vType > 0.5 ? headCol : chimneyCol;
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -765,16 +792,16 @@ function buildVolumetricSmoke() {
 
 // --- Falling Water Droplets Rushing Down Under Gravity (Strictly Monotonic!) ---
 function buildFallingDrops() {
-  const count = isMobile ? 160 : 240;
+  const count = isMobile ? 240 : 340;
   const startPos = new Float32Array(count * 3);
   const fallInfo = new Float32Array(count * 3);
 
   const streams = [
-    { x: -0.05, yTop: 0.14, z: 0.08, h: 0.52, w: 0.058 },
-    { x: -0.15, yTop: 0.27, z: 0.06, h: 0.36, w: 0.026 },
-    { x:  0.07, yTop: 0.24, z: 0.06, h: 0.36, w: 0.026 },
-    { x: -0.21, yTop: -0.07, z: 0.05, h: 0.27, w: 0.032 },
-    { x:  0.06, yTop: -0.11, z: 0.05, h: 0.25, w: 0.032 },
+    { x: -0.05, yTop: 0.14, z: 0.08, h: 0.52, w: 0.062 },
+    { x: -0.15, yTop: 0.27, z: 0.06, h: 0.36, w: 0.028 },
+    { x:  0.07, yTop: 0.24, z: 0.06, h: 0.36, w: 0.028 },
+    { x: -0.21, yTop: -0.07, z: 0.05, h: 0.27, w: 0.034 },
+    { x:  0.06, yTop: -0.11, z: 0.05, h: 0.25, w: 0.034 },
   ];
 
   for (let i = 0; i < count; i++) {
@@ -784,7 +811,7 @@ function buildFallingDrops() {
     startPos[i * 3 + 2] = s.z + (Math.random() - 0.5) * 0.025;
 
     fallInfo[i * 3] = Math.random();
-    fallInfo[i * 3 + 1] = 0.85 + Math.random() * 0.85;
+    fallInfo[i * 3 + 1] = 0.95 + Math.random() * 0.95;
     fallInfo[i * 3 + 2] = s.h;
   }
 
@@ -809,25 +836,25 @@ function buildFallingDrops() {
       varying float vAlpha;
 
       void main() {
-        float life = fract(aFall.x + uFlowTime * aFall.y * 1.25);
+        float life = fract(aFall.x + uFlowTime * aFall.y * 1.45);
         vec3 p = position;
-        p.y -= (life * 0.42 + life * life * 0.58) * aFall.z;
+        p.y -= (life * 0.38 + life * life * 0.62) * aFall.z;
         p.x -= life * 0.02;
 
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mv;
-        gl_PointSize = (3.4 + uLoad * 2.2) * (3.2 / max(-mv.z, 0.5));
-        vAlpha = sin(life * 3.14159) * (0.44 + uLoad * 0.40);
+        gl_PointSize = (4.6 + uLoad * 2.6) * (3.2 / max(-mv.z, 0.5));
+        vAlpha = sin(life * 3.14159) * (0.58 + uLoad * 0.38);
       }
     `,
     fragmentShader: /* glsl */ `
       precision highp float;
       varying float vAlpha;
       void main() {
-        vec2 c = (gl_PointCoord - 0.5) * vec2(2.8, 1.35);
+        vec2 c = (gl_PointCoord - 0.5) * vec2(3.2, 1.15);
         float r2 = dot(c, c);
         if (r2 > 1.0) discard;
-        gl_FragColor = vec4(0.86, 0.99, 1.0, exp(-2.4 * r2) * vAlpha);
+        gl_FragColor = vec4(0.88, 0.99, 1.0, exp(-2.2 * r2) * vAlpha);
       }
     `,
   });
