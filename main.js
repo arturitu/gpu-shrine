@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '11';
+const VERSION = '12';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -363,14 +363,26 @@ async function buildDiorama() {
         float isWind = smoothstep(0.35, 0.7, aMask.g);
         float isLiquid = smoothstep(0.35, 0.7, aMask.b);
 
-        // Monotonic downward surface wave on waterfalls & outward ripple on pool (NEVER reverses!)
+        // Physical 3D waterfall shape deformation (undulation, tumbling swells & volume bulge)
         if (isLiquid > 0.05) {
           float isWaterfall = smoothstep(0.33, 0.40, uv.y);
-          float amp = 0.0035 + uLoad * 0.0040;
-          pos.z += sin(uv.y * 74.0 + uFlowTime * 7.5 + uv.x * 24.0) * amp * isWaterfall * isLiquid;
+          // Anchor smoothly to 0 at the mouth/eyelids (uv.y > 0.62) & pool surface (uv.y < 0.35)
+          float anchor = smoothstep(0.34, 0.43, uv.y) * (1.0 - smoothstep(0.56, 0.66, uv.y));
+          float wf = isWaterfall * isLiquid;
 
+          // Tumbling forward 3D water swells rolling downward
+          float swell = sin(uv.y * 32.0 + uFlowTime * 4.8 + uv.x * 16.0);
+          float ripple = cos(uv.y * 62.0 + uFlowTime * 7.5 - uv.x * 24.0);
+          pos.z += (swell * (0.014 + uLoad * 0.012) + ripple * 0.005) * wf * (0.35 + 0.65 * anchor);
+
+          // Organic lateral swaying / curtain undulation of the falling water sheet
+          float sway = sin(uv.y * 24.0 + uFlowTime * 3.8) * (0.011 + uLoad * 0.009)
+                     + cos(uv.y * 44.0 + uFlowTime * 6.0 + uv.x * 12.0) * 0.004;
+          pos.x += sway * wf * anchor;
+
+          // Pool surface waves
           float poolDist = length(uv - vec2(0.45, 0.30));
-          pos.y += sin(poolDist * 98.0 - uFlowTime * 4.5) * (0.0025 + uLoad * 0.0025) * (1.0 - isWaterfall) * isLiquid;
+          pos.y += sin(poolDist * 95.0 - uFlowTime * 4.5) * (0.003 + uLoad * 0.003) * (1.0 - isWaterfall) * isLiquid;
         }
 
         // Gentle breeze sway on dangling roots & cables under the island
@@ -1127,8 +1139,8 @@ const activePointers = new Map();
 let lastDragX = 0;
 let lastDragY = 0;
 let lastPinchDist = 0;
-const MAX_YAW = THREE.MathUtils.degToRad(9.5);
-const MAX_PITCH = THREE.MathUtils.degToRad(6.5);
+const MAX_YAW = THREE.MathUtils.degToRad(14.0);
+const MAX_PITCH = THREE.MathUtils.degToRad(9.0);
 const MIN_ZOOM = 0.78;
 const MAX_ZOOM = 2.6;
 
@@ -1305,11 +1317,11 @@ function animate() {
     state.autoPhase += dt;
     const cycle = (state.autoPhase % 15.0) / 15.0;
 
-    desiredYaw = Math.sin(cycle * Math.PI * 2.0) * THREE.MathUtils.degToRad(7.5);
-    desiredPitch = Math.sin(cycle * Math.PI * 4.0) * THREE.MathUtils.degToRad(3.0);
+    desiredYaw = Math.sin(cycle * Math.PI * 2.0) * THREE.MathUtils.degToRad(13.5);
+    desiredPitch = Math.sin(cycle * Math.PI * 4.0) * THREE.MathUtils.degToRad(6.5);
 
     const zoomWave = Math.sin(Math.max(0, Math.min(1, (cycle - 0.30) / 0.58)) * Math.PI);
-    desiredZoom = 1.0 + zoomWave * 0.28;
+    desiredZoom = 1.0 + zoomWave * 0.34;
 
     let autoLoad = 0.0;
     if (cycle > 0.35 && cycle < 0.75) {
@@ -1350,8 +1362,8 @@ function animate() {
   state.glitch = Math.max(0.0, state.glitch - dt * 4.5);
   state.kwh += dt * (0.9 + state.load * 58.0);
 
-  // Strictly monotonic integrated physics clocks capped to realistic physical gravity
-  state.flowTime += dt * (0.72 + state.load * 0.45);
+  // Strictly monotonic integrated physics clocks (water 2x slower & physically heavy)
+  state.flowTime += dt * (0.36 + state.load * 0.22);
   state.smokeTime += dt * (0.95 + state.load * 0.90);
 
   state.yaw += (desiredYaw - state.yaw) * Math.min(1.0, dt * 5.5);
@@ -1408,15 +1420,52 @@ function animate() {
   renderer.render(postScene, postCamera);
 }
 
-// --- Screen Wake Lock (prevents mobile screen from sleeping during idle auto-capture) ---
+// --- Bulletproof Keep-Awake (Screen Wake Lock + silent inline video fallback for mobile) ---
 let wakeLock = null;
+let keepAwakeVideo = null;
+
+function startKeepAwakeVideo() {
+  if (keepAwakeVideo) {
+    if (keepAwakeVideo.paused) keepAwakeVideo.play().catch(() => {});
+    return;
+  }
+  try {
+    const c = document.createElement('canvas');
+    c.width = 2;
+    c.height = 2;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#050608';
+    ctx.fillRect(0, 0, 2, 2);
+    if (!c.captureStream) return;
+
+    const v = document.createElement('video');
+    v.srcObject = c.captureStream(1);
+    v.muted = true;
+    v.loop = true;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('muted', '');
+    v.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;bottom:0;right:0;';
+    document.body.appendChild(v);
+    keepAwakeVideo = v;
+    v.play().catch(() => {});
+  } catch (_) {
+    // Fallback ignored if unsupported
+  }
+}
+
 async function requestWakeLock() {
-  if (!('wakeLock' in navigator) || document.hidden) return;
+  if (document.hidden) return;
+  startKeepAwakeVideo();
+  if (!('wakeLock' in navigator)) return;
   try {
     if (wakeLock && !wakeLock.released) return;
     wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => {
+      if (!document.hidden) setTimeout(requestWakeLock, 500);
+    });
   } catch (_) {
-    // Ignored if browser requires user gesture or battery saver blocks it
+    // Will retry automatically on first touch gesture
   }
 }
 
@@ -1424,6 +1473,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) requestWakeLock();
 });
 window.addEventListener('pointerdown', requestWakeLock, { passive: true });
+window.addEventListener('touchstart', requestWakeLock, { passive: true });
 
 buildDiorama().then(() => {
   requestWakeLock();
