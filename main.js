@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-const VERSION = '5';
+const VERSION = '6';
 const ASSETS = {
   albedo: `assets/albedo.jpg?v=${VERSION}`,
   blink: `assets/blink.jpg?v=${VERSION}`,
@@ -548,37 +548,40 @@ async function buildDiorama() {
         // --- LIVING GPU FURNACE, BLINKING SERVER RACK LEDS & SMARTPHONES (RED MASK) ---
         if (isHeat > 0.02) {
           float isPhone = 1.0 - smoothstep(0.37, 0.44, vUv.y);
-          float isFurnace = smoothstep(0.15, 0.35, baseCol.r - baseCol.g * 1.25) * smoothstep(0.22, 0.40, baseCol.r);
-          float isServerLed = (1.0 - isPhone) * (1.0 - isFurnace);
+
+          // Exact spatial bounds for the side server rack LED columns (keeps center head furnace 100% pure orange!)
+          float rightRack = step(0.615, vUv.x) * step(vUv.x, 0.74) * step(0.45, vUv.y) * step(vUv.y, 0.84);
+          float leftRack = step(0.39, vUv.x) * step(vUv.x, 0.445) * step(0.52, vUv.y) * step(vUv.y, 0.76);
+          float isServerLed = clamp(rightRack + leftRack, 0.0, 1.0) * (1.0 - isPhone);
+          float isFurnace = (1.0 - isPhone) * (1.0 - isServerLed);
 
           // 1) Tiny smartphones in the crowd
           float phoneFlicker = 0.5 + 0.5 * sin(uTime * (5.0 + uLoad * 9.0) + vUv.x * 41.0 + vUv.y * 33.0);
           vec3 phoneGlow = vec3(0.65, 0.97, 1.0) * (0.25 + phoneFlicker * 0.30 + uLoad * 0.45);
 
-          // 2) Internal burning GPU furnace
+          // 2) Internal burning GPU furnace (pure fiery orange/amber, zero green artifacts)
           float gpuPulse = 0.5 + 0.5 * sin(uTime * (4.0 + uLoad * 8.0) + vUv.y * 24.0);
-          vec3 gpuGlow = vec3(1.0, 0.38, 0.08) * (0.14 + gpuPulse * 0.16 + uLoad * 0.45);
+          vec3 gpuGlow = vec3(1.0, 0.38, 0.08) * (0.14 + gpuPulse * 0.16 + uLoad * 0.42);
 
-          // 3) Server rack activity LEDs: independent per-LED data-center blinking!
-          vec2 ledCell = floor(vUv * 220.0);
+          // 3) Server rack activity LEDs: crisp independent blinking preserving tiny LED shapes
+          vec2 ledCell = floor(vUv * 260.0);
           float ledId = hash21(ledCell);
-          float blinkHz = 2.5 + ledId * 5.5 + uLoad * 14.0;
+          float blinkHz = 2.2 + ledId * 5.0 + uLoad * 12.0;
           float tick = floor(uTime * blinkHz + ledId * 37.0);
           float rndState = hash21(ledCell + vec2(tick * 0.13, tick * 0.29));
-          float duty = mix(0.42, 0.78, uLoad);
+          float duty = mix(0.45, 0.80, uLoad);
           float ledOn = step(1.0 - duty, rndState);
 
-          // Realistic data-center LED colors: emerald green, crisp cyan, and amber/red activity bursts under load
-          vec3 ledColor = ledId < 0.62
-            ? vec3(0.18, 1.0, 0.48)
-            : (ledId < 0.85 ? vec3(0.35, 0.95, 1.0) : vec3(1.0, 0.42, 0.12));
-          if (uLoad > 0.45 && rndState > 0.86) {
-            ledColor = vec3(1.0, 0.32, 0.10); // Busy amber/red spike at high compute
+          // Bright data-center green/cyan LEDs with occasional amber activity spikes under load
+          vec3 ledColor = ledId < 0.72
+            ? vec3(0.20, 1.0, 0.52)
+            : (ledId < 0.90 ? vec3(0.35, 0.95, 1.0) : vec3(1.0, 0.48, 0.14));
+          if (uLoad > 0.45 && rndState > 0.84) {
+            ledColor = vec3(1.0, 0.36, 0.10);
           }
 
-          // Dim unlit LEDs slightly so lit ones pop sharply
-          col = mix(col, col * 0.45, isServerLed * isHeat * (1.0 - ledOn));
-          vec3 ledGlow = ledColor * ledOn * (0.85 + uLoad * 0.75);
+          col = mix(col, col * 0.35, isServerLed * isHeat * (1.0 - ledOn));
+          vec3 ledGlow = ledColor * ledOn * (0.95 + uLoad * 0.85);
 
           col += (phoneGlow * isPhone + gpuGlow * isFurnace + ledGlow * isServerLed) * isHeat;
         }
@@ -599,56 +602,63 @@ async function buildDiorama() {
   loaderEl.classList.add('hidden');
 }
 
-// --- Realistic Volumetric 3D Smoke (Chimneys + Cracked GPU Head, Scales with Compute Load) ---
+// --- Realistic Volumetric 3D Smoke (Instanced Billboard Quads — no mobile gl_PointSize cap!) ---
 function buildVolumetricSmoke() {
-  const count = isMobile ? 110 : 150;
-  const pos = new Float32Array(count * 3);
+  const count = isMobile ? 84 : 114;
+  const basePlane = new THREE.PlaneGeometry(1, 1);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.index = basePlane.index;
+  geo.attributes.position = basePlane.attributes.position;
+  geo.attributes.uv = basePlane.attributes.uv;
+
+  const origins = new Float32Array(count * 3);
   const meta = new Float32Array(count * 4); // x: phase, y: speed, z: sourceType (0=chimney, 1=head), w: random seed
 
   const emitters = [
-    // Chimneys (left cooling unit, left stacks, right stacks)
-    { x: -0.43, y:  0.03, z: -0.07, spread: 0.045, type: 0.0 }, // Left twin chimney stacks
-    { x: -0.54, y: -0.09, z: -0.04, spread: 0.055, type: 0.0 }, // Left fan chiller unit
-    { x:  0.54, y:  0.01, z: -0.07, spread: 0.045, type: 0.0 }, // Right chimney stacks
+    // Chimneys (slightly forward in z so puffs rise cleanly out of mouths without mesh clipping)
+    { x: -0.42, y:  0.05, z:  0.03, spread: 0.035, type: 0.0 }, // Left twin chimney stacks
+    { x: -0.53, y: -0.06, z:  0.05, spread: 0.045, type: 0.0 }, // Left fan chiller unit
+    { x:  0.55, y:  0.03, z:  0.03, spread: 0.035, type: 0.0 }, // Right chimney stacks
     // Giant GPU head vents & cracked burning skull
-    { x:  0.10, y:  0.67, z:  0.02, spread: 0.085, type: 1.0 }, // Top cracked skull heatsink
-    { x:  0.08, y:  0.50, z:  0.06, spread: 0.065, type: 1.0 }, // Cracked forehead furnace
-    { x:  0.31, y:  0.44, z:  0.00, spread: 0.060, type: 1.0 }, // Right GPU rack side exhaust
+    { x:  0.11, y:  0.69, z:  0.07, spread: 0.070, type: 1.0 }, // Top cracked skull heatsink
+    { x:  0.09, y:  0.54, z:  0.09, spread: 0.055, type: 1.0 }, // Cracked forehead furnace
+    { x:  0.30, y:  0.46, z:  0.05, spread: 0.050, type: 1.0 }, // Right GPU rack side exhaust
   ];
 
   for (let i = 0; i < count; i++) {
     const e = emitters[i % emitters.length];
-    pos[i * 3] = e.x + (Math.random() - 0.5) * e.spread;
-    pos[i * 3 + 1] = e.y + (Math.random() - 0.5) * 0.03;
-    pos[i * 3 + 2] = e.z + (Math.random() - 0.5) * 0.04;
+    origins[i * 3] = e.x + (Math.random() - 0.5) * e.spread;
+    origins[i * 3 + 1] = e.y + (Math.random() - 0.5) * 0.025;
+    origins[i * 3 + 2] = e.z + (Math.random() - 0.5) * 0.03;
 
     meta[i * 4] = Math.random();
-    meta[i * 4 + 1] = 0.55 + Math.random() * 0.65;
+    meta[i * 4 + 1] = 0.65 + Math.random() * 0.55;
     meta[i * 4 + 2] = e.type;
     meta[i * 4 + 3] = Math.random() * 6.2831;
   }
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
+  geo.setAttribute('aOrigin', new THREE.InstancedBufferAttribute(origins, 3));
+  geo.setAttribute('aMeta', new THREE.InstancedBufferAttribute(meta, 4));
+  geo.instanceCount = count;
 
   smokeUniforms = {
     uTime: { value: 0 },
     uLoad: { value: 0 },
-    uBaseSize: { value: isMobile ? 46.0 : 62.0 },
   };
 
   const mat = new THREE.ShaderMaterial({
     uniforms: smokeUniforms,
     transparent: true,
+    depthTest: true,
     depthWrite: false,
     blending: THREE.NormalBlending,
     vertexShader: /* glsl */ `
+      attribute vec3 aOrigin;
       attribute vec4 aMeta;
       uniform float uTime;
       uniform float uLoad;
-      uniform float uBaseSize;
 
+      varying vec2 vUv;
       varying float vLife;
       varying float vType;
       varying float vAngle;
@@ -660,35 +670,37 @@ function buildVolumetricSmoke() {
         float isHead = aMeta.z;
         float seed = aMeta.w;
 
-        // Smoke rises faster and higher as compute load increases
-        float rate = (0.14 + uLoad * 0.24) * speed;
+        float rate = (0.16 + uLoad * 0.24) * speed;
         float life = fract(phase + uTime * rate);
 
-        vec3 p = position;
-        float riseH = (isHead > 0.5 ? 0.34 : 0.38) * (1.0 + uLoad * 0.85);
-        p.y += life * riseH;
+        vec3 center = aOrigin;
+        float riseH = (isHead > 0.5 ? 0.34 : 0.40) * (1.0 + uLoad * 0.75);
+        center.y += life * riseH;
 
-        // Organic turbulent curl & gentle breeze drift to the right
-        float drift = (0.045 + uLoad * 0.055) * life;
-        p.x += drift + sin(uTime * 1.1 + seed + life * 4.2) * (0.03 + life * 0.045);
-        p.z += cos(uTime * 0.9 + seed * 1.3 + life * 3.5) * (0.02 + life * 0.03);
+        // Organic turbulent curl & gentle breeze drift
+        float drift = (0.045 + uLoad * 0.05) * life;
+        center.x += drift + sin(uTime * 1.15 + seed + life * 4.0) * (0.022 + life * 0.04);
+        center.z += cos(uTime * 0.95 + seed * 1.3 + life * 3.2) * (0.015 + life * 0.025);
 
-        vec4 mv = modelViewMatrix * vec4(p, 1.0);
-        gl_Position = projectionMatrix * mv;
+        // World-space puff size (grows smoothly as it rises; bigger & denser under compute load)
+        float quadSize = (0.11 + life * 0.22) * (0.88 + uLoad * 0.50);
 
-        // Puffs expand smoothly as they billow upward; denser & wider with more compute
-        float sizeScale = (0.55 + life * 1.35) * (0.85 + uLoad * 0.55);
-        gl_PointSize = uBaseSize * sizeScale * (3.3 / max(-mv.z, 0.5));
+        // Camera-facing billboard in view space
+        vec4 mvCenter = modelViewMatrix * vec4(center, 1.0);
+        mvCenter.xy += position.xy * quadSize;
+        gl_Position = projectionMatrix * mvCenter;
 
+        vUv = uv;
         vLife = life;
         vType = isHead;
-        vAngle = seed + life * (seed > 3.14 ? 1.1 : -1.1);
+        vAngle = seed + life * (seed > 3.14 ? 1.0 : -1.0);
         vSeed = seed;
       }
     `,
     fragmentShader: /* glsl */ `
       precision mediump float;
       uniform float uLoad;
+      varying vec2 vUv;
       varying float vLife;
       varying float vType;
       varying float vAngle;
@@ -723,38 +735,37 @@ function buildVolumetricSmoke() {
       }
 
       void main() {
-        vec2 c = gl_PointCoord * 2.0 - 1.0;
+        vec2 c = vUv * 2.0 - 1.0;
         float r = length(c);
         if (r > 1.0) discard;
 
-        // Rotate UVs per puff so every cloud looks unique and curls organically
         float cs = cos(vAngle);
         float sn = sin(vAngle);
         vec2 rc = mat2(cs, -sn, sn, cs) * c;
 
-        float cloud = fbm(rc * 2.4 + vec2(vSeed, vSeed * 0.7));
-        float shape = smoothstep(1.0, 0.18, r) * smoothstep(0.22, 0.78, cloud);
+        float cloud = fbm(rc * 2.5 + vec2(vSeed, vSeed * 0.7));
+        float shape = smoothstep(1.0, 0.12, r) * smoothstep(0.18, 0.74, cloud);
 
-        // Smooth fade-in at vent & gentle dissipation at top
-        float envelope = smoothstep(0.0, 0.18, vLife) * (1.0 - smoothstep(0.45, 1.0, vLife));
+        float envelope = smoothstep(0.0, 0.16, vLife) * (1.0 - smoothstep(0.42, 1.0, vLife));
 
-        // Chimneys emit soft steam at idle -> thicker gray smoke under load;
-        // GPU head emits subtle wispy heat-haze at idle -> heavy warm-lit exhaust under load!
-        float baseDensity = vType > 0.5 ? (0.09 + uLoad * 0.34) : (0.16 + uLoad * 0.30);
-        float alpha = shape * envelope * baseDensity;
-        if (alpha < 0.008) discard;
+        // Clearly visible wispy steam at idle -> thick billowing exhaust under compute load
+        float density = vType > 0.5 ? (0.16 + uLoad * 0.44) : (0.28 + uLoad * 0.40);
+        float alpha = clamp(shape * envelope * density, 0.0, 0.72);
+        if (alpha < 0.01) discard;
 
-        // Realistic lighting: cool gray chimney steam; warm orange underglow on fresh GPU head smoke
-        vec3 chimneyCol = mix(vec3(0.58, 0.62, 0.68), vec3(0.42, 0.44, 0.48), vLife);
-        vec3 headWarm = mix(vec3(0.95, 0.46, 0.18), vec3(0.45, 0.44, 0.46), smoothstep(0.0, 0.55, vLife));
-        vec3 col = vType > 0.5 ? mix(chimneyCol, headWarm, 0.35 + uLoad * 0.55) : chimneyCol;
+        // Soft cool-gray chimney steam; warm orange underglow on smoke rising from cracked GPU head
+        vec3 chimneyCol = mix(vec3(0.68, 0.72, 0.76), vec3(0.44, 0.47, 0.52), vLife);
+        vec3 headWarm = mix(vec3(0.95, 0.48, 0.20), vec3(0.46, 0.46, 0.50), smoothstep(0.0, 0.55, vLife));
+        vec3 col = vType > 0.5 ? mix(chimneyCol, headWarm, 0.30 + uLoad * 0.58) : chimneyCol;
 
         gl_FragColor = vec4(col, alpha);
       }
     `,
   });
 
-  dioramaGroup.add(new THREE.Points(geo, mat));
+  const smokeMesh = new THREE.Mesh(geo, mat);
+  smokeMesh.frustumCulled = false;
+  dioramaGroup.add(smokeMesh);
 }
 
 // --- Falling Water Droplets Rushing Down the Streams (Scales with Caudal) ---
@@ -1060,9 +1071,6 @@ function resize() {
   state.baseCamZ = 3.45 / Math.max(fitAspect, 0.56);
 
   renderTarget.setSize(Math.round(w * dpr), Math.round(h * dpr));
-  if (smokeUniforms) {
-    smokeUniforms.uBaseSize.value = (Math.min(w, h) * dpr) * 0.075;
-  }
 }
 
 window.addEventListener('resize', resize);
