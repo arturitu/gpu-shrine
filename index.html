@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#050608" />
+  <title>GPU SHRINE</title>
+  <link rel="stylesheet" href="style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+
+  <div id="loader">
+    <div class="loader-dot"></div>
+    <span>LOADING SHRINE</span>
+  </div>
+
+  <!-- Minimal top status -->
+  <header class="hud-top">
+    <div class="stat-pill">
+      <span class="dot" id="heat-dot"></span>
+      <span id="tier-label">FREE TIER · $0.00</span>
+    </div>
+    <div class="stat-pill subtle" id="burn-readout">0.0 kWh</div>
+  </header>
+
+  <!-- Minimal bottom controls -->
+  <footer class="hud-bottom">
+    <button id="btn-compute" class="btn-primary" type="button">+ FREE COMPUTE</button>
+    <div class="toggles">
+      <button id="btn-pixel" class="btn-chip active" type="button">PIXEL</button>
+      <button id="btn-thermal" class="btn-chip" type="button">THERMAL</button>
+      <button id="btn-sound" class="btn-chip" type="button">AUDIO</button>
+    </div>
+  </footer>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
